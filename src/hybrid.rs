@@ -1,21 +1,32 @@
-//! Hybrid attention + SSM/short-conv recipes (`jamba`, `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`).
+//! Hybrid attention + SSM/short-conv recipes (`jamba`, `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`)
+//! with cached 1D parameters, pre-quantized decode, and batched prefill GEMM.
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
-use jero_kernels_rvv::lfm2_shortconv_step_f32;
+use jero_kernels_rvv::{
+    RopeType, lfm2_shortconv_step_f32, mamba2_conv1d_silu_chunk_f32, mamba2_ssd_chunk_scan_f32,
+};
 
 use crate::arena::{PingPongRecurrentArena, RECURRENT_HEADER_FLOATS};
-use crate::dense::{
-    DenseAttnLayerSpec, dispatch_moe_ffn_strict, even_head_dim, finalize_scaled_logits,
-    rmsnorm_standard, router_present, run_decode_with, run_dense_attention_sublayer_scaled,
-    run_dense_swiglu_ffn, run_prefill_with,
+use crate::cache::{
+    CachedLayerFlags, CachedModelState, cached_layer_flags_with, cached_optional_f32_with,
+    cached_required_f32_with, cached_ssm_heads_hint_with, model_cache_for,
 };
-use crate::mamba2::{resolve_divisible_ssm_geometry, run_mamba2_layer_step};
+use crate::dense::{
+    DenseAttnLayerSpec, DenseScratch, dispatch_moe_ffn_strict, even_head_dim,
+    finalize_scaled_logits, rmsnorm_standard, router_present, run_decode_with,
+    run_dense_attention_prefill_scaled, run_dense_attention_sublayer_scaled,
+    run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
+};
+use crate::mamba2::{
+    MambaScratch, apply_grouped_ssm_norm, load_mamba2_layer_params, probe_ssm_conv_channels,
+    read_ssm_input_norm, resolve_divisible_ssm_geometry, run_mamba2_layer_step,
+};
 use crate::schedule::{
     HybridLayerKind, KV_BLOCK_SIZE, hybrid_recurrent_slot_floats, resolve_hybrid_layer_schedule,
 };
 use crate::weights::{
-    embed_token_strict, has_any_tensor, is_supported_quant, project_linear_strict,
-    read_optional_f32, read_required_f32,
+    embed_token_into, has_any_tensor, is_supported_quant, matmul_linear_batch_strict,
+    project_linear_into, resolve_optional_tensor,
 };
 
 /// Executes one `LFM2` gated causal depthwise short-convolution operator step, delegating
@@ -81,6 +92,8 @@ pub struct HybridSsmTransformerRecipe {
     pub d_conv: usize,
     /// Mamba-2 state width (`ssm.state_size`).
     pub d_state: usize,
+    /// Mamba-2 SSM head count (`ssm.time_step_rank`; `0` auto-infers from checkpoint `ssm_a`).
+    pub ssm_heads: usize,
     /// Mamba-2 B/C group count (`ssm.group_count`).
     pub n_groups: usize,
     /// LFM2 short-convolution cache length (`shortconv.l_cache`).
@@ -91,6 +104,10 @@ pub struct HybridSsmTransformerRecipe {
     pub rms_eps: f32,
     /// `RoPE` base frequency (`rope.freq_base`).
     pub rope_theta: f32,
+    /// Whether attention layers apply rotary embeddings (`false` for `NoPE` Granite-4 hybrid).
+    pub use_rope: bool,
+    /// `RoPE` memory layout (`NeoX` for `LFM2`, `Norm` for `Jamba`/`Zamba2`/`GraniteHybrid`).
+    pub rope_type: RopeType,
     /// Optional `GraniteHybrid` embedding multiplier (`1.0` default).
     pub embedding_scale: f32,
     /// Optional `GraniteHybrid` residual branch multiplier (`1.0` default).
@@ -138,11 +155,14 @@ impl HybridSsmTransformerRecipe {
             d_inner: 8192,
             d_conv: 4,
             d_state: 16,
+            ssm_heads: 0,
             n_groups: 1,
             shortconv_l_cache: 3,
             vocab_size: 65_536,
             rms_eps: 1e-6,
             rope_theta: 10_000.0,
+            use_rope: true,
+            rope_type: RopeType::Norm,
             embedding_scale: 1.0,
             residual_scale: 1.0,
             attention_scale: None,
@@ -188,11 +208,14 @@ impl HybridSsmTransformerRecipe {
             d_inner: 8192,
             d_conv: 4,
             d_state: 128,
+            ssm_heads: 0,
             n_groups: 1,
             shortconv_l_cache: 3,
             vocab_size: 49_152,
             rms_eps: 1e-5,
             rope_theta: 1_000_000.0,
+            use_rope: false,
+            rope_type: RopeType::Norm,
             embedding_scale: 1.0,
             residual_scale: 1.0,
             attention_scale: None,
@@ -230,11 +253,14 @@ impl HybridSsmTransformerRecipe {
             d_inner: 2048,
             d_conv: 3,
             d_state: 16,
+            ssm_heads: 0,
             n_groups: 1,
             shortconv_l_cache: 3,
             vocab_size: 65_536,
             rms_eps: 1e-5,
             rope_theta: 1_000_000.0,
+            use_rope: true,
+            rope_type: RopeType::NeoX,
             embedding_scale: 1.0,
             residual_scale: 1.0,
             attention_scale: None,
@@ -276,12 +302,78 @@ impl HybridSsmTransformerRecipe {
         }
     }
 
+    fn resolve_ssm_heads(
+        &self,
+        cache: Option<&CachedModelState>,
+        schedule: &[HybridLayerKind],
+        weights: &dyn ModelWeights,
+    ) -> usize {
+        if self.ssm_heads > 0 {
+            return self.ssm_heads;
+        }
+        let probed = cached_ssm_heads_hint_with(cache, || {
+            let first_ssm = schedule
+                .iter()
+                .position(|k| matches!(k, HybridLayerKind::Mamba2Ssd { .. }))?;
+            let a_g = format!("blk.{first_ssm}.ssm_a");
+            let a_b = format!("backbone.layers.{first_ssm}.mixer.A_log");
+            let a_m = format!("model.layers.{first_ssm}.mamba.A_log");
+            let d_g = format!("blk.{first_ssm}.ssm_d");
+            if let Ok(Some(view)) = resolve_optional_tensor(weights, &[&a_g, &a_b, &a_m, &d_g]) {
+                let elems = view.num_elements();
+                if elems > 0 {
+                    return Some(elems);
+                }
+            }
+            None
+        });
+        probed.unwrap_or(self.n_heads_q)
+    }
+
+    fn attn_layer_flags(
+        cache: Option<&CachedModelState>,
+        weights: &dyn ModelWeights,
+        layer_idx: usize,
+    ) -> CachedLayerFlags {
+        cached_layer_flags_with(cache, layer_idx, || {
+            let q_norm_gguf = format!("blk.{layer_idx}.attn_q_norm.weight");
+            let k_norm_gguf = format!("blk.{layer_idx}.attn_k_norm.weight");
+            let q_norm_hf = format!("model.layers.{layer_idx}.self_attn.q_layernorm.weight");
+            let k_norm_hf = format!("model.layers.{layer_idx}.self_attn.k_layernorm.weight");
+            let q_bias_gguf = format!("blk.{layer_idx}.attn_q.bias");
+            let k_bias_gguf = format!("blk.{layer_idx}.attn_k.bias");
+            let v_bias_gguf = format!("blk.{layer_idx}.attn_v.bias");
+            let q_bias_hf = format!("model.layers.{layer_idx}.self_attn.q_proj.bias");
+            let k_bias_hf = format!("model.layers.{layer_idx}.self_attn.k_proj.bias");
+            let v_bias_hf = format!("model.layers.{layer_idx}.self_attn.v_proj.bias");
+            CachedLayerFlags {
+                use_qk_norm: has_any_tensor(
+                    weights,
+                    &[&q_norm_gguf, &k_norm_gguf, &q_norm_hf, &k_norm_hf],
+                ),
+                use_qkv_bias: has_any_tensor(
+                    weights,
+                    &[
+                        &q_bias_gguf,
+                        &k_bias_gguf,
+                        &v_bias_gguf,
+                        &q_bias_hf,
+                        &k_bias_hf,
+                        &v_bias_hf,
+                    ],
+                ),
+                has_ffn_down_bias: false,
+            }
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "dispatches single-layer Mamba2 SSD update inside hybrid loop"
     )]
     fn run_hybrid_ssm_layer(
         &self,
+        cache: Option<&CachedModelState>,
         layer_idx: usize,
         recurrent_layer_slot: usize,
         hidden: &mut [f32],
@@ -289,28 +381,33 @@ impl HybridSsmTransformerRecipe {
         rec_arena: &mut PingPongRecurrentArena<'_>,
         ssm_geom: (usize, usize, usize, usize, usize, usize),
         weights: &dyn ModelWeights,
+        dense_scratch: &mut DenseScratch,
+        mamba_scratch: &mut MambaScratch,
     ) -> Result<(), K3Error> {
         let hidden_dim = hidden.len();
         let (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups) = ssm_geom;
-        let n_attn = format!("blk.{layer_idx}.attn_norm.weight");
-        let n_op = format!("blk.{layer_idx}.operator_norm.weight");
-        let n_ssm = format!("blk.{layer_idx}.ssm_norm.weight");
-        let n_b = format!("backbone.layers.{layer_idx}.norm.weight");
-        let n_hf = format!("model.layers.{layer_idx}.input_layernorm.weight");
-        let norm_w =
-            read_required_f32(weights, &[&n_attn, &n_op, &n_ssm, &n_b, &n_hf], hidden_dim)?;
-        let mut normed = vec![0.0_f32; hidden_dim];
-        rmsnorm_standard(&mut normed, hidden, &norm_w, self.rms_eps)?;
+        let norm_w = read_ssm_input_norm(cache, weights, layer_idx, hidden_dim)?;
+        dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
+        rmsnorm_standard(
+            &mut dense_scratch.norm_hidden,
+            hidden,
+            &norm_w,
+            self.rms_eps,
+        )?;
 
+        let (conv_channels, _) =
+            probe_ssm_conv_channels(weights, layer_idx, d_inner, d_conv, n_groups, d_state)?;
         rec_arena.read_slot(recurrent_layer_slot, slot_buf);
-        let conv_elems = d_inner * (d_conv - 1);
+        let conv_elems = conv_channels * (d_conv - 1);
         let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
         let ssm_state = &mut ssm_rest[..d_inner * d_state];
-        let mut ssm_delta = hidden.to_vec();
+        dense_scratch.expert_out.resize(hidden_dim, 0.0);
+        dense_scratch.expert_out[..hidden_dim].copy_from_slice(hidden);
         run_mamba2_layer_step(
+            cache,
             layer_idx,
-            &normed,
-            &mut ssm_delta,
+            &dense_scratch.norm_hidden[..hidden_dim],
+            &mut dense_scratch.expert_out[..hidden_dim],
             conv_state,
             ssm_state,
             d_inner,
@@ -319,24 +416,36 @@ impl HybridSsmTransformerRecipe {
             ssm_heads,
             ssm_head_dim,
             n_groups,
+            self.rms_eps,
             weights,
+            mamba_scratch,
         )?;
-        for (h, d) in hidden.iter_mut().zip(ssm_delta.iter()) {
-            let branch = *d - *h;
+        for (h, &d) in hidden
+            .iter_mut()
+            .zip(dense_scratch.expert_out[..hidden_dim].iter())
+        {
+            let branch = d - *h;
             *h += branch * self.residual_scale;
         }
         rec_arena.write_staging_slot(recurrent_layer_slot, slot_buf);
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches single-layer LFM2 ShortConv update inside hybrid loop"
+    )]
     fn run_hybrid_shortconv_layer(
         &self,
+        cache: Option<&CachedModelState>,
         layer_idx: usize,
         recurrent_layer_slot: usize,
         hidden: &mut [f32],
         slot_buf: &mut [f32],
         rec_arena: &mut PingPongRecurrentArena<'_>,
         weights: &dyn ModelWeights,
+        dense_scratch: &mut DenseScratch,
+        mamba_scratch: &mut MambaScratch,
     ) -> Result<(), K3Error> {
         let hidden_dim = hidden.len();
         let l_cache = self.shortconv_l_cache.max(2);
@@ -344,21 +453,38 @@ impl HybridSsmTransformerRecipe {
         let n_attn = format!("blk.{layer_idx}.attn_norm.weight");
         let n_hf_op = format!("model.layers.{layer_idx}.operator_norm.weight");
         let n_hf_in = format!("model.layers.{layer_idx}.input_layernorm.weight");
-        let norm_w = read_required_f32(weights, &[&n_op, &n_attn, &n_hf_op, &n_hf_in], hidden_dim)?;
-        let mut normed = vec![0.0_f32; hidden_dim];
-        rmsnorm_standard(&mut normed, hidden, &norm_w, self.rms_eps)?;
+        let norm_w = cached_required_f32_with(
+            cache,
+            weights,
+            &[&n_op, &n_attn, &n_hf_op, &n_hf_in],
+            hidden_dim,
+        )?;
+        dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
+        rmsnorm_standard(
+            &mut dense_scratch.norm_hidden,
+            hidden,
+            &norm_w,
+            self.rms_eps,
+        )?;
 
         let in_g = format!("blk.{layer_idx}.shortconv.in_proj.weight");
         let in_hf = format!("model.layers.{layer_idx}.conv.in_proj.weight");
-        let proj3 = project_linear_strict(weights, &[&in_g, &in_hf], &normed, 3 * hidden_dim)?;
-        let b_gate = &proj3[0..hidden_dim];
-        let c_gate = &proj3[hidden_dim..2 * hidden_dim];
-        let x_proj = &proj3[2 * hidden_dim..3 * hidden_dim];
+        mamba_scratch.in_proj.resize(3 * hidden_dim, 0.0);
+        project_linear_into(
+            weights,
+            &[&in_g, &in_hf],
+            &dense_scratch.norm_hidden[..hidden_dim],
+            &mut mamba_scratch.in_proj[..3 * hidden_dim],
+        )?;
+        let b_gate = &mamba_scratch.in_proj[0..hidden_dim];
+        let c_gate = &mamba_scratch.in_proj[hidden_dim..2 * hidden_dim];
+        let x_proj = &mamba_scratch.in_proj[2 * hidden_dim..3 * hidden_dim];
 
         let conv_weight_gguf = format!("blk.{layer_idx}.shortconv.conv.weight");
         let conv_weight_alt = format!("blk.{layer_idx}.shortconv_conv.weight");
         let conv_weight_hf = format!("model.layers.{layer_idx}.conv.conv.weight");
-        let conv_weight = read_required_f32(
+        let conv_weight = cached_required_f32_with(
+            cache,
             weights,
             &[&conv_weight_gguf, &conv_weight_alt, &conv_weight_hf],
             hidden_dim * l_cache,
@@ -366,12 +492,17 @@ impl HybridSsmTransformerRecipe {
 
         let conv_bias_gguf = format!("blk.{layer_idx}.shortconv.conv.bias");
         let conv_bias_hf = format!("model.layers.{layer_idx}.conv.conv.bias");
-        let conv_bias = read_optional_f32(weights, &[&conv_bias_gguf, &conv_bias_hf], hidden_dim)?;
+        let conv_bias = cached_optional_f32_with(
+            cache,
+            weights,
+            &[&conv_bias_gguf, &conv_bias_hf],
+            hidden_dim,
+        )?;
 
         let conv_elems = hidden_dim * (l_cache - 1);
         rec_arena.read_slot(recurrent_layer_slot, slot_buf);
         let conv_state = &mut slot_buf[..conv_elems];
-        let mut sc_out = vec![0.0_f32; hidden_dim];
+        mamba_scratch.conv_out.resize(hidden_dim, 0.0);
         lfm2_shortconv_step(
             conv_state,
             b_gate,
@@ -379,16 +510,25 @@ impl HybridSsmTransformerRecipe {
             x_proj,
             &conv_weight,
             conv_bias.as_deref(),
-            &mut sc_out,
+            &mut mamba_scratch.conv_out[..hidden_dim],
             hidden_dim,
             l_cache,
         )?;
 
         let out_g = format!("blk.{layer_idx}.shortconv.out_proj.weight");
         let out_hf = format!("model.layers.{layer_idx}.conv.out_proj.weight");
-        let out_proj = project_linear_strict(weights, &[&out_g, &out_hf], &sc_out, hidden_dim)?;
+        mamba_scratch.out_proj.resize(hidden_dim, 0.0);
+        project_linear_into(
+            weights,
+            &[&out_g, &out_hf],
+            &mamba_scratch.conv_out[..hidden_dim],
+            &mut mamba_scratch.out_proj[..hidden_dim],
+        )?;
         rec_arena.write_staging_slot(recurrent_layer_slot, slot_buf);
-        for (h, &o) in hidden.iter_mut().zip(out_proj.iter()) {
+        for (h, &o) in hidden
+            .iter_mut()
+            .zip(mamba_scratch.out_proj[..hidden_dim].iter())
+        {
             *h += o * self.residual_scale;
         }
         Ok(())
@@ -400,6 +540,7 @@ impl HybridSsmTransformerRecipe {
     )]
     fn run_hybrid_layer_step(
         &self,
+        cache: Option<&CachedModelState>,
         layer_idx: usize,
         kind: HybridLayerKind,
         step: (usize, usize),
@@ -411,6 +552,8 @@ impl HybridSsmTransformerRecipe {
         ssm_geom: (usize, usize, usize, usize, usize, usize),
         num_kv_layers: usize,
         weights: &dyn ModelWeights,
+        dense_scratch: &mut DenseScratch,
+        mamba_scratch: &mut MambaScratch,
     ) -> Result<(), K3Error> {
         let (pos, seq_len) = step;
         let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
@@ -424,33 +567,12 @@ impl HybridSsmTransformerRecipe {
                 } else {
                     &mut kv_region[..0]
                 };
+                let flags = Self::attn_layer_flags(cache, weights, layer_idx);
                 let mut layer_spec = attn_spec;
-                let q_norm_gguf = format!("blk.{layer_idx}.attn_q_norm.weight");
-                let k_norm_gguf = format!("blk.{layer_idx}.attn_k_norm.weight");
-                let q_norm_hf = format!("model.layers.{layer_idx}.self_attn.q_layernorm.weight");
-                let k_norm_hf = format!("model.layers.{layer_idx}.self_attn.k_layernorm.weight");
-                layer_spec.use_qk_norm = has_any_tensor(
-                    weights,
-                    &[&q_norm_gguf, &k_norm_gguf, &q_norm_hf, &k_norm_hf],
-                );
-                let q_bias_gguf = format!("blk.{layer_idx}.attn_q.bias");
-                let k_bias_gguf = format!("blk.{layer_idx}.attn_k.bias");
-                let v_bias_gguf = format!("blk.{layer_idx}.attn_v.bias");
-                let q_bias_hf = format!("model.layers.{layer_idx}.self_attn.q_proj.bias");
-                let k_bias_hf = format!("model.layers.{layer_idx}.self_attn.k_proj.bias");
-                let v_bias_hf = format!("model.layers.{layer_idx}.self_attn.v_proj.bias");
-                layer_spec.use_qkv_bias = has_any_tensor(
-                    weights,
-                    &[
-                        &q_bias_gguf,
-                        &k_bias_gguf,
-                        &v_bias_gguf,
-                        &q_bias_hf,
-                        &k_bias_hf,
-                        &v_bias_hf,
-                    ],
-                );
+                layer_spec.use_qk_norm = flags.use_qk_norm;
+                layer_spec.use_qkv_bias = flags.use_qkv_bias;
                 run_dense_attention_sublayer_scaled(
+                    cache,
                     layer_spec,
                     layer_idx,
                     pos,
@@ -460,12 +582,14 @@ impl HybridSsmTransformerRecipe {
                     weights,
                     self.attention_scale,
                     self.residual_scale,
+                    dense_scratch,
                 )?;
             }
             HybridLayerKind::Mamba2Ssd {
                 recurrent_layer_slot,
             } => {
                 self.run_hybrid_ssm_layer(
+                    cache,
                     layer_idx,
                     recurrent_layer_slot,
                     hidden,
@@ -473,19 +597,330 @@ impl HybridSsmTransformerRecipe {
                     rec_arena,
                     ssm_geom,
                     weights,
+                    dense_scratch,
+                    mamba_scratch,
                 )?;
             }
             HybridLayerKind::Lfm2ShortConv {
                 recurrent_layer_slot,
             } => {
                 self.run_hybrid_shortconv_layer(
+                    cache,
                     layer_idx,
                     recurrent_layer_slot,
                     hidden,
                     slot_buf,
                     rec_arena,
                     weights,
+                    dense_scratch,
+                    mamba_scratch,
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "batched hybrid prefill executes batched ShortConv/Mamba2/GQA layers across M tokens"
+    )]
+    fn run_hybrid_layer_prefill(
+        &self,
+        cache: Option<&CachedModelState>,
+        layer_idx: usize,
+        kind: HybridLayerKind,
+        start_pos: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        h_seq: &mut [f32],
+        attn_spec: DenseAttnLayerSpec,
+        kv_region: &mut [f32],
+        rec_arena: &mut PingPongRecurrentArena<'_>,
+        slot_buf: &mut [f32],
+        ssm_geom: (usize, usize, usize, usize, usize, usize),
+        num_kv_layers: usize,
+        weights: &dyn ModelWeights,
+        dense_scratch: &mut DenseScratch,
+        mamba_scratch: &mut MambaScratch,
+    ) -> Result<(), K3Error> {
+        let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
+        match kind {
+            HybridLayerKind::GqaAttention { kv_layer_slot } => {
+                let layer_kv = if kv_layer_slot < num_kv_layers
+                    && layer_stride > 0
+                    && (kv_layer_slot + 1) * layer_stride <= kv_region.len()
+                {
+                    &mut kv_region[kv_layer_slot * layer_stride..(kv_layer_slot + 1) * layer_stride]
+                } else {
+                    &mut kv_region[..0]
+                };
+                let flags = Self::attn_layer_flags(cache, weights, layer_idx);
+                let mut layer_spec = attn_spec;
+                layer_spec.use_qk_norm = flags.use_qk_norm;
+                layer_spec.use_qkv_bias = flags.use_qkv_bias;
+                run_dense_attention_prefill_scaled(
+                    cache,
+                    layer_spec,
+                    layer_idx,
+                    start_pos,
+                    seq_len,
+                    hidden_dim,
+                    h_seq,
+                    layer_kv,
+                    weights,
+                    self.attention_scale,
+                    self.residual_scale,
+                    dense_scratch,
+                )?;
+            }
+            HybridLayerKind::Lfm2ShortConv {
+                recurrent_layer_slot,
+            } => {
+                let l_cache = self.shortconv_l_cache.max(2);
+                let n_op = format!("blk.{layer_idx}.operator_norm.weight");
+                let n_attn = format!("blk.{layer_idx}.attn_norm.weight");
+                let n_hf_op = format!("model.layers.{layer_idx}.operator_norm.weight");
+                let n_hf_in = format!("model.layers.{layer_idx}.input_layernorm.weight");
+                let norm_w = cached_required_f32_with(
+                    cache,
+                    weights,
+                    &[&n_op, &n_attn, &n_hf_op, &n_hf_in],
+                    hidden_dim,
+                )?;
+                dense_scratch.norm_hidden.resize(seq_len * hidden_dim, 0.0);
+                for t in 0..seq_len {
+                    rmsnorm_standard(
+                        &mut dense_scratch.norm_hidden[t * hidden_dim..(t + 1) * hidden_dim],
+                        &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                        &norm_w,
+                        self.rms_eps,
+                    )?;
+                }
+
+                let in_g = format!("blk.{layer_idx}.shortconv.in_proj.weight");
+                let in_hf = format!("model.layers.{layer_idx}.conv.in_proj.weight");
+                mamba_scratch.in_proj.resize(seq_len * 3 * hidden_dim, 0.0);
+                matmul_linear_batch_strict(
+                    weights,
+                    &[&in_g, &in_hf],
+                    &dense_scratch.norm_hidden[..seq_len * hidden_dim],
+                    seq_len,
+                    hidden_dim,
+                    3 * hidden_dim,
+                    &mut mamba_scratch.in_proj[..seq_len * 3 * hidden_dim],
+                )?;
+
+                let cw_g = format!("blk.{layer_idx}.shortconv.conv.weight");
+                let cw_alt = format!("blk.{layer_idx}.shortconv_conv.weight");
+                let cw_hf = format!("model.layers.{layer_idx}.conv.conv.weight");
+                let conv_w = cached_required_f32_with(
+                    cache,
+                    weights,
+                    &[&cw_g, &cw_alt, &cw_hf],
+                    hidden_dim * l_cache,
+                )?;
+                let conv_bias_gguf = format!("blk.{layer_idx}.shortconv.conv.bias");
+                let conv_bias_hf = format!("model.layers.{layer_idx}.conv.conv.bias");
+                let conv_b = cached_optional_f32_with(
+                    cache,
+                    weights,
+                    &[&conv_bias_gguf, &conv_bias_hf],
+                    hidden_dim,
+                )?;
+
+                let conv_elems = hidden_dim * (l_cache - 1);
+                rec_arena.read_slot(recurrent_layer_slot, slot_buf);
+                let conv_state = &mut slot_buf[..conv_elems];
+                mamba_scratch.conv_out.resize(seq_len * hidden_dim, 0.0);
+                for t in 0..seq_len {
+                    let row = &mamba_scratch.in_proj[t * 3 * hidden_dim..(t + 1) * 3 * hidden_dim];
+                    lfm2_shortconv_step(
+                        conv_state,
+                        &row[0..hidden_dim],
+                        &row[hidden_dim..2 * hidden_dim],
+                        &row[2 * hidden_dim..3 * hidden_dim],
+                        &conv_w,
+                        conv_b.as_deref(),
+                        &mut mamba_scratch.conv_out[t * hidden_dim..(t + 1) * hidden_dim],
+                        hidden_dim,
+                        l_cache,
+                    )?;
+                }
+
+                let out_g = format!("blk.{layer_idx}.shortconv.out_proj.weight");
+                let out_hf = format!("model.layers.{layer_idx}.conv.out_proj.weight");
+                mamba_scratch.out_proj.resize(seq_len * hidden_dim, 0.0);
+                matmul_linear_batch_strict(
+                    weights,
+                    &[&out_g, &out_hf],
+                    &mamba_scratch.conv_out[..seq_len * hidden_dim],
+                    seq_len,
+                    hidden_dim,
+                    hidden_dim,
+                    &mut mamba_scratch.out_proj[..seq_len * hidden_dim],
+                )?;
+                rec_arena.write_staging_slot(recurrent_layer_slot, slot_buf);
+                for (h, &o) in h_seq
+                    .iter_mut()
+                    .zip(mamba_scratch.out_proj[..seq_len * hidden_dim].iter())
+                {
+                    *h += o * self.residual_scale;
+                }
+            }
+            HybridLayerKind::Mamba2Ssd {
+                recurrent_layer_slot,
+            } => {
+                let (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups) = ssm_geom;
+                let bc_dim = n_groups * d_state;
+                let proj_dim = 2 * d_inner + 2 * bc_dim + ssm_heads;
+
+                let norm_w = read_ssm_input_norm(cache, weights, layer_idx, hidden_dim)?;
+                dense_scratch.norm_hidden.resize(seq_len * hidden_dim, 0.0);
+                for t in 0..seq_len {
+                    rmsnorm_standard(
+                        &mut dense_scratch.norm_hidden[t * hidden_dim..(t + 1) * hidden_dim],
+                        &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                        &norm_w,
+                        self.rms_eps,
+                    )?;
+                }
+
+                mamba_scratch.in_proj.resize(seq_len * proj_dim, 0.0);
+                let in_g = format!("blk.{layer_idx}.ssm_in.weight");
+                let in_b = format!("backbone.layers.{layer_idx}.mixer.in_proj.weight");
+                let in_m = format!("model.layers.{layer_idx}.mamba.in_proj.weight");
+                matmul_linear_batch_strict(
+                    weights,
+                    &[&in_g, &in_b, &in_m],
+                    &dense_scratch.norm_hidden[..seq_len * hidden_dim],
+                    seq_len,
+                    hidden_dim,
+                    proj_dim,
+                    &mut mamba_scratch.in_proj[..seq_len * proj_dim],
+                )?;
+
+                let params = load_mamba2_layer_params(
+                    cache, weights, layer_idx, d_inner, d_conv, d_state, ssm_heads, n_groups,
+                )?;
+                mamba_scratch.z_seq.resize(seq_len * d_inner, 0.0);
+                mamba_scratch
+                    .xbc_seq
+                    .resize(seq_len * params.conv_channels, 0.0);
+                mamba_scratch.dt_seq.resize(seq_len * ssm_heads, 0.0);
+                mamba_scratch.x_proj_seq.resize(seq_len * bc_dim, 0.0);
+                mamba_scratch.norm_tmp.resize(seq_len * bc_dim, 0.0);
+
+                for t in 0..seq_len {
+                    let p = &mamba_scratch.in_proj[t * proj_dim..(t + 1) * proj_dim];
+                    mamba_scratch.z_seq[t * d_inner..(t + 1) * d_inner]
+                        .copy_from_slice(&p[0..d_inner]);
+                    mamba_scratch.xbc_seq[t * params.conv_channels..(t + 1) * params.conv_channels]
+                        .copy_from_slice(&p[d_inner..d_inner + params.conv_channels]);
+                    let b_off = 2 * d_inner;
+                    let c_off = b_off + bc_dim;
+                    let dt_off = c_off + bc_dim;
+                    if !params.conv_is_xbc {
+                        mamba_scratch.x_proj_seq[t * bc_dim..(t + 1) * bc_dim]
+                            .copy_from_slice(&p[b_off..c_off]);
+                        mamba_scratch.norm_tmp[t * bc_dim..(t + 1) * bc_dim]
+                            .copy_from_slice(&p[c_off..dt_off]);
+                    }
+                    mamba_scratch.dt_seq[t * ssm_heads..(t + 1) * ssm_heads]
+                        .copy_from_slice(&p[dt_off..dt_off + ssm_heads]);
+                }
+
+                let conv_elems = params.conv_channels * (d_conv - 1);
+                rec_arena.read_slot(recurrent_layer_slot, slot_buf);
+                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
+                let ssm_state = &mut ssm_rest[..d_inner * d_state];
+
+                mamba_scratch
+                    .conv_out
+                    .resize(seq_len * params.conv_channels, 0.0);
+                mamba2_conv1d_silu_chunk_f32(
+                    conv_state,
+                    &mamba_scratch.xbc_seq[..seq_len * params.conv_channels],
+                    &params.conv_weight,
+                    params.conv_bias.as_deref(),
+                    &mut mamba_scratch.conv_out[..seq_len * params.conv_channels],
+                    seq_len,
+                    params.conv_channels,
+                    d_conv,
+                )?;
+
+                if params.conv_is_xbc {
+                    mamba_scratch.x_proj_seq.resize(seq_len * bc_dim, 0.0);
+                    mamba_scratch.norm_tmp.resize(seq_len * bc_dim, 0.0);
+                    mamba_scratch.ssm_y.resize(seq_len * d_inner, 0.0);
+                    for t in 0..seq_len {
+                        let c_row = &mamba_scratch.conv_out
+                            [t * params.conv_channels..(t + 1) * params.conv_channels];
+                        mamba_scratch.ssm_y[t * d_inner..(t + 1) * d_inner]
+                            .copy_from_slice(&c_row[..d_inner]);
+                        mamba_scratch.x_proj_seq[t * bc_dim..(t + 1) * bc_dim]
+                            .copy_from_slice(&c_row[d_inner..d_inner + bc_dim]);
+                        mamba_scratch.norm_tmp[t * bc_dim..(t + 1) * bc_dim]
+                            .copy_from_slice(&c_row[d_inner + bc_dim..d_inner + 2 * bc_dim]);
+                    }
+                    mamba_scratch.conv_out[..seq_len * d_inner]
+                        .copy_from_slice(&mamba_scratch.ssm_y[..seq_len * d_inner]);
+                }
+
+                mamba_scratch.ssm_y.resize(seq_len * d_inner, 0.0);
+                mamba2_ssd_chunk_scan_f32(
+                    ssm_state,
+                    &mut mamba_scratch.ssm_y[..seq_len * d_inner],
+                    &mamba_scratch.conv_out[..seq_len * d_inner],
+                    &mamba_scratch.dt_seq[..seq_len * ssm_heads],
+                    params.dt_bias.as_deref(),
+                    &params.a_neg,
+                    &mamba_scratch.x_proj_seq[..seq_len * bc_dim],
+                    &mamba_scratch.norm_tmp[..seq_len * bc_dim],
+                    Some(&params.d_skip),
+                    Some(&mamba_scratch.z_seq[..seq_len * d_inner]),
+                    seq_len,
+                    ssm_heads,
+                    ssm_head_dim,
+                    d_state,
+                    n_groups,
+                )?;
+
+                if let Some(norm_w) = params.ssm_norm.as_deref() {
+                    mamba_scratch
+                        .norm_tmp
+                        .resize(d_inner / n_groups.max(1), 0.0);
+                    for t in 0..seq_len {
+                        apply_grouped_ssm_norm(
+                            &mut mamba_scratch.ssm_y[t * d_inner..(t + 1) * d_inner],
+                            norm_w,
+                            n_groups,
+                            self.rms_eps,
+                            &mut mamba_scratch.norm_tmp,
+                        )?;
+                    }
+                }
+
+                mamba_scratch.out_proj.resize(seq_len * hidden_dim, 0.0);
+                let out_g = format!("blk.{layer_idx}.ssm_out.weight");
+                let out_b = format!("backbone.layers.{layer_idx}.mixer.out_proj.weight");
+                let out_m = format!("model.layers.{layer_idx}.mamba.out_proj.weight");
+                matmul_linear_batch_strict(
+                    weights,
+                    &[&out_g, &out_b, &out_m],
+                    &mamba_scratch.ssm_y[..seq_len * d_inner],
+                    seq_len,
+                    d_inner,
+                    hidden_dim,
+                    &mut mamba_scratch.out_proj[..seq_len * hidden_dim],
+                )?;
+                rec_arena.write_staging_slot(recurrent_layer_slot, slot_buf);
+                for (h, &o) in h_seq
+                    .iter_mut()
+                    .zip(mamba_scratch.out_proj[..seq_len * hidden_dim].iter())
+                {
+                    *h += o * self.residual_scale;
+                }
             }
         }
         Ok(())
@@ -495,9 +930,9 @@ impl HybridSsmTransformerRecipe {
         &self,
         schedule: &[HybridLayerKind],
         hidden_dim: usize,
-        dims: (usize, usize, usize, usize),
+        dims: (usize, usize, usize, usize, usize),
     ) -> usize {
-        let (d_inner, d_conv, d_state, l_cache) = dims;
+        let (d_inner, d_conv, d_state, n_groups, l_cache) = dims;
         let mut slot_floats = hybrid_recurrent_slot_floats(
             self.architecture_id,
             hidden_dim,
@@ -511,7 +946,8 @@ impl HybridSsmTransformerRecipe {
             .iter()
             .any(|k| matches!(k, HybridLayerKind::Mamba2Ssd { .. }))
         {
-            slot_floats = slot_floats.max(d_inner * (d_conv - 1) + d_inner * d_state);
+            let conv_ch = d_inner + 2 * n_groups * d_state;
+            slot_floats = slot_floats.max(conv_ch * (d_conv - 1) + d_inner * d_state);
         }
         if schedule
             .iter()
@@ -536,16 +972,24 @@ impl HybridSsmTransformerRecipe {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "single-token hybrid forward executes mixed layers, FFN/MoE, logits, and ping-pong commit"
+    )]
     fn execute_hybrid_token<Ffn>(
         &self,
+        cache: Option<&CachedModelState>,
         step: (u32, usize, usize, usize),
         logits: &mut [f32],
         kv_cache: &mut [f32],
         weights: &dyn ModelWeights,
+        dense_scratch: &mut DenseScratch,
+        mamba_scratch: &mut MambaScratch,
         mut run_ffn: Ffn,
     ) -> Result<(), K3Error>
     where
-        Ffn: FnMut(usize, &[f32], &dyn ModelWeights) -> Result<Vec<f32>, K3Error>,
+        Ffn: FnMut(usize, &[f32], &dyn ModelWeights, &mut DenseScratch) -> Result<(), K3Error>,
     {
         self.validate_scales()?;
         let (tok, pos, seq_len, n_ctx) = step;
@@ -566,6 +1010,8 @@ impl HybridSsmTransformerRecipe {
             head_dim: head_d_even,
             rms_eps: self.rms_eps,
             rope_theta: self.rope_theta,
+            rope_type: self.rope_type,
+            use_rope: self.use_rope,
             use_qkv_bias: false,
             use_qk_norm: false,
         };
@@ -579,13 +1025,14 @@ impl HybridSsmTransformerRecipe {
         let d_conv = self.d_conv.max(2);
         let d_state = self.d_state.max(1);
         let l_cache = self.shortconv_l_cache.max(2);
+        let req_ssm_heads = self.resolve_ssm_heads(cache, &schedule, weights);
         let (ssm_heads, ssm_head_dim, n_groups) =
-            resolve_divisible_ssm_geometry(d_inner, self.n_heads_q, self.n_groups);
+            resolve_divisible_ssm_geometry(d_inner, req_ssm_heads, self.n_groups);
 
         let rec_slot_floats = self.resolve_rec_slot_floats(
             &schedule,
             hidden_dim,
-            (d_inner, d_conv, d_state, l_cache),
+            (d_inner, d_conv, d_state, n_groups, l_cache),
         );
         let rec_needed = if num_rec_layers > 0 {
             RECURRENT_HEADER_FLOATS.saturating_add(2 * num_rec_layers * rec_slot_floats)
@@ -593,7 +1040,8 @@ impl HybridSsmTransformerRecipe {
             0
         };
 
-        let mut hidden = embed_token_strict(tok, hidden_dim, weights)?;
+        let mut hidden = vec![0.0_f32; hidden_dim];
+        embed_token_into(tok, hidden_dim, weights, &mut hidden)?;
         if (self.embedding_scale - 1.0).abs() > f32::EPSILON {
             for h in &mut hidden {
                 *h *= self.embedding_scale;
@@ -615,12 +1063,14 @@ impl HybridSsmTransformerRecipe {
 
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
-        let mut slot_buf = vec![0.0_f32; rec_slot_floats];
+        mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let residual_scale = self.residual_scale;
         let ssm_geom = (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups);
 
         for (layer_idx, &kind) in schedule.iter().enumerate() {
-            self.run_hybrid_layer_step(
+            let mut slot_buf = std::mem::take(&mut mamba_scratch.slot_buf);
+            let res = self.run_hybrid_layer_step(
+                cache,
                 layer_idx,
                 kind,
                 (pos, seq_len),
@@ -632,25 +1082,312 @@ impl HybridSsmTransformerRecipe {
                 ssm_geom,
                 num_kv_layers,
                 weights,
-            )?;
+                dense_scratch,
+                mamba_scratch,
+            );
+            mamba_scratch.slot_buf = slot_buf;
+            res?;
 
-            let ffn_norm_g = format!("blk.{layer_idx}.ffn_norm.weight");
-            let ffn_norm_hf = format!("model.layers.{layer_idx}.post_attention_layernorm.weight");
-            let ffn_norm_w = read_required_f32(weights, &[&ffn_norm_g, &ffn_norm_hf], hidden_dim)?;
-            let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-            rmsnorm_standard(&mut norm_ffn_in, &hidden, &ffn_norm_w, self.rms_eps)?;
-            let ffn_out = run_ffn(layer_idx, &norm_ffn_in, weights)?;
-            for (h, &f) in hidden.iter_mut().zip(ffn_out.iter()) {
+            let ffn_norm_w = cached_required_f32_with(
+                cache,
+                weights,
+                &[
+                    &format!("blk.{layer_idx}.ffn_norm.weight"),
+                    &format!("blk.{layer_idx}.pre_ff_layernorm.weight"),
+                    &format!("model.layers.{layer_idx}.post_attention_layernorm.weight"),
+                    &format!("model.layers.{layer_idx}.pre_ff_layernorm.weight"),
+                ],
+                hidden_dim,
+            )?;
+            dense_scratch.norm_ffn_in.resize(hidden_dim, 0.0);
+            rmsnorm_standard(
+                &mut dense_scratch.norm_ffn_in,
+                &hidden,
+                &ffn_norm_w,
+                self.rms_eps,
+            )?;
+            run_ffn(
+                layer_idx,
+                &dense_scratch.norm_ffn_in.clone(),
+                weights,
+                dense_scratch,
+            )?;
+            for (h, &f) in hidden
+                .iter_mut()
+                .zip(dense_scratch.ffn_out[..hidden_dim].iter())
+            {
                 *h += f * residual_scale;
             }
         }
 
         if !logits.is_empty() {
-            finalize_scaled_logits(&hidden, self.rms_eps, self.logit_scale, logits, weights)?;
+            dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
+            finalize_scaled_logits(
+                cache,
+                &hidden,
+                self.rms_eps,
+                self.logit_scale,
+                false,
+                logits,
+                weights,
+                &mut dense_scratch.norm_hidden[..hidden_dim],
+            )?;
         }
 
         let step_num = u32::try_from(pos + 1).unwrap_or(u32::MAX);
         rec_arena.commit(step_num);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched hybrid prefill dispatches single-token fast path and batched ShortConv/GQA/FFN/MoE layer pipeline"
+    )]
+    fn execute_hybrid_prefill<Ffn>(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+        weights: &dyn ModelWeights,
+        mut run_ffn_batch: Ffn,
+    ) -> Result<(), K3Error>
+    where
+        Ffn: FnMut(
+            Option<&CachedModelState>,
+            usize,
+            usize,
+            &[f32],
+            &dyn ModelWeights,
+            &mut DenseScratch,
+        ) -> Result<(), K3Error>,
+    {
+        self.validate_scales()?;
+        let prompt = ctx
+            .jump_forward_tokens()
+            .unwrap_or_else(|| ctx.prompt_tokens())
+            .to_vec();
+        if prompt.is_empty() {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.architecture_id.to_owned(),
+                reason: "prefill prompt_tokens cannot be empty".to_owned(),
+            });
+        }
+        let seq_len = prompt.len();
+        let start_pos = ctx.position();
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(K3Error::ContextLengthExceeded {
+                requested_tokens: usize::MAX,
+                max_context_tokens: ctx.n_ctx(),
+            })?;
+        if end_pos > ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: end_pos,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let mut dense_scratch = DenseScratch::default();
+        let mut mamba_scratch = MambaScratch::default();
+        let n_ctx = ctx.n_ctx();
+
+        if seq_len == 1 {
+            let logits_len = ctx.logits().len();
+            let compute_logits = ctx.compute_logits();
+            let mut step_logits = if compute_logits && logits_len > 0 {
+                vec![0.0_f32; logits_len]
+            } else {
+                Vec::new()
+            };
+            self.execute_hybrid_token(
+                cache,
+                (prompt[0], start_pos, end_pos, n_ctx),
+                &mut step_logits,
+                ctx.kv_cache_mut(),
+                weights,
+                &mut dense_scratch,
+                &mut mamba_scratch,
+                |layer, norm_in, w, ds| run_ffn_batch(cache, layer, 1, norm_in, w, ds),
+            )?;
+            if compute_logits && logits_len > 0 {
+                ctx.logits_mut().copy_from_slice(&step_logits);
+            }
+            let _ = ctx.advance_position(1)?;
+            return Ok(());
+        }
+
+        let schedule = self.effective_schedule(weights);
+        let hidden_dim = self.hidden_dim.max(2);
+        let head_d_even = even_head_dim(self.head_dim);
+        let n_kv = self.n_heads_kv.max(1);
+        let num_kv_layers = schedule
+            .iter()
+            .filter(|k| matches!(k, HybridLayerKind::GqaAttention { .. }))
+            .count();
+        let num_rec_layers = schedule.len().saturating_sub(num_kv_layers);
+
+        let attn_spec = DenseAttnLayerSpec {
+            ffn_dim: self.ffn_dim.max(4),
+            n_heads_q: self.n_heads_q.max(1),
+            n_heads_kv: n_kv,
+            head_dim: head_d_even,
+            rms_eps: self.rms_eps,
+            rope_theta: self.rope_theta,
+            rope_type: self.rope_type,
+            use_rope: self.use_rope,
+            use_qkv_bias: false,
+            use_qk_norm: false,
+        };
+
+        let d_inner = if self.d_inner == 0 {
+            hidden_dim
+        } else {
+            self.d_inner
+        }
+        .max(1);
+        let d_conv = self.d_conv.max(2);
+        let d_state = self.d_state.max(1);
+        let l_cache = self.shortconv_l_cache.max(2);
+        let req_ssm_heads = self.resolve_ssm_heads(cache, &schedule, weights);
+        let (ssm_heads, ssm_head_dim, n_groups) =
+            resolve_divisible_ssm_geometry(d_inner, req_ssm_heads, self.n_groups);
+
+        let rec_slot_floats = self.resolve_rec_slot_floats(
+            &schedule,
+            hidden_dim,
+            (d_inner, d_conv, d_state, n_groups, l_cache),
+        );
+        let rec_needed = if num_rec_layers > 0 {
+            RECURRENT_HEADER_FLOATS.saturating_add(2 * num_rec_layers * rec_slot_floats)
+        } else {
+            0
+        };
+
+        let mut h_seq = vec![0.0_f32; seq_len * hidden_dim];
+        for (t, &tok) in prompt.iter().enumerate() {
+            embed_token_into(
+                tok,
+                hidden_dim,
+                weights,
+                &mut h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+            )?;
+        }
+        if (self.embedding_scale - 1.0).abs() > f32::EPSILON {
+            for h in &mut h_seq {
+                *h *= self.embedding_scale;
+            }
+        }
+
+        let compute_logits = ctx.compute_logits();
+        let logits_len = ctx.logits().len();
+        let kv_dim = n_kv * head_d_even;
+        let kv_slice = ctx.kv_cache_mut();
+        let (kv_region_len, rec_end) = partition_hybrid_arena(
+            kv_slice.len(),
+            num_kv_layers,
+            num_rec_layers,
+            kv_dim,
+            n_ctx,
+            rec_needed,
+        );
+        let (kv_region, rest) = kv_slice.split_at_mut(kv_region_len);
+        let rec_len = rec_end.saturating_sub(kv_region_len).min(rest.len());
+        let rec_region = &mut rest[..rec_len];
+
+        let mut rec_arena =
+            PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
+        let residual_scale = self.residual_scale;
+        let ssm_geom = (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups);
+
+        for (layer_idx, &kind) in schedule.iter().enumerate() {
+            let mut slot_buf = std::mem::take(&mut mamba_scratch.slot_buf);
+            let res = self.run_hybrid_layer_prefill(
+                cache,
+                layer_idx,
+                kind,
+                start_pos,
+                seq_len,
+                hidden_dim,
+                &mut h_seq,
+                attn_spec,
+                kv_region,
+                &mut rec_arena,
+                &mut slot_buf,
+                ssm_geom,
+                num_kv_layers,
+                weights,
+                &mut dense_scratch,
+                &mut mamba_scratch,
+            );
+            mamba_scratch.slot_buf = slot_buf;
+            res?;
+
+            let ffn_norm_w = cached_required_f32_with(
+                cache,
+                weights,
+                &[
+                    &format!("blk.{layer_idx}.ffn_norm.weight"),
+                    &format!("blk.{layer_idx}.pre_ff_layernorm.weight"),
+                    &format!("model.layers.{layer_idx}.post_attention_layernorm.weight"),
+                    &format!("model.layers.{layer_idx}.pre_ff_layernorm.weight"),
+                ],
+                hidden_dim,
+            )?;
+            dense_scratch.norm_ffn_in.resize(seq_len * hidden_dim, 0.0);
+            for t in 0..seq_len {
+                rmsnorm_standard(
+                    &mut dense_scratch.norm_ffn_in[t * hidden_dim..(t + 1) * hidden_dim],
+                    &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                    &ffn_norm_w,
+                    self.rms_eps,
+                )?;
+            }
+            let norm_ffn_copy = std::mem::take(&mut dense_scratch.norm_ffn_in);
+            let ffn_res = run_ffn_batch(
+                cache,
+                layer_idx,
+                seq_len,
+                &norm_ffn_copy,
+                weights,
+                &mut dense_scratch,
+            );
+            dense_scratch.norm_ffn_in = norm_ffn_copy;
+            ffn_res?;
+            for (h, &f) in h_seq
+                .iter_mut()
+                .zip(dense_scratch.ffn_out[..seq_len * hidden_dim].iter())
+            {
+                *h += f * residual_scale;
+            }
+        }
+
+        let mut final_logits = if compute_logits && logits_len > 0 {
+            vec![0.0_f32; logits_len]
+        } else {
+            Vec::new()
+        };
+        if !final_logits.is_empty() {
+            dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
+            let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
+            finalize_scaled_logits(
+                cache,
+                last_hidden,
+                self.rms_eps,
+                self.logit_scale,
+                false,
+                &mut final_logits,
+                weights,
+                &mut dense_scratch.norm_hidden[..hidden_dim],
+            )?;
+        }
+
+        let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
+        rec_arena.commit(step_num);
+        if !final_logits.is_empty() {
+            ctx.logits_mut().copy_from_slice(&final_logits);
+        }
+        let _ = ctx.advance_position(seq_len)?;
         Ok(())
     }
 }
@@ -712,22 +1449,13 @@ impl ArchRecipe for HybridSsmTransformerRecipe {
     ) -> Result<(), K3Error> {
         let hidden_dim = self.hidden_dim.max(2);
         let ffn_dim = self.ffn_dim.max(4);
-        let n_ctx = ctx.n_ctx();
-        run_prefill_with(
-            ctx,
-            self.architecture_id,
-            |tok, pos, seq_len, kv, logits| {
-                self.execute_hybrid_token(
-                    (tok, pos, seq_len, n_ctx),
-                    logits,
-                    kv,
-                    weights,
-                    |layer, norm_in, w| {
-                        run_dense_swiglu_ffn(layer, hidden_dim, ffn_dim, norm_in, w)
-                    },
-                )
-            },
-        )
+        self.execute_hybrid_prefill(ctx, weights, |_cache, layer, seq_len, norm_in, w, ds| {
+            if seq_len == 1 {
+                run_dense_swiglu_ffn_into(layer, hidden_dim, ffn_dim, norm_in, w, ds)
+            } else {
+                run_dense_swiglu_ffn_prefill(layer, seq_len, hidden_dim, ffn_dim, norm_in, w, ds)
+            }
+        })
     }
 
     fn decode_step(
@@ -738,13 +1466,22 @@ impl ArchRecipe for HybridSsmTransformerRecipe {
         let hidden_dim = self.hidden_dim.max(2);
         let ffn_dim = self.ffn_dim.max(4);
         let n_ctx = ctx.n_ctx();
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let mut dense_scratch = DenseScratch::default();
+        let mut mamba_scratch = MambaScratch::default();
         run_decode_with(ctx, self.architecture_id, |tok, pos, kv, logits| {
             self.execute_hybrid_token(
+                cache,
                 (tok, pos, pos + 1, n_ctx),
                 logits,
                 kv,
                 weights,
-                |layer, norm_in, w| run_dense_swiglu_ffn(layer, hidden_dim, ffn_dim, norm_in, w),
+                &mut dense_scratch,
+                &mut mamba_scratch,
+                |layer, norm_in, w, ds| {
+                    run_dense_swiglu_ffn_into(layer, hidden_dim, ffn_dim, norm_in, w, ds)
+                },
             )
         })
     }
@@ -787,29 +1524,56 @@ impl Lfm2MoeRecipe {
         }
     }
 
-    fn execute_layer_ffn(
+    fn execute_layer_ffn_batch(
         &self,
+        cache: Option<&CachedModelState>,
         layer: usize,
+        seq_len: usize,
         norm_in: &[f32],
         weights: &dyn ModelWeights,
-    ) -> Result<Vec<f32>, K3Error> {
+        dense_scratch: &mut DenseScratch,
+    ) -> Result<(), K3Error> {
         let hidden_dim = self.base.hidden_dim.max(2);
         let dense_dim = self.base.ffn_dim.max(4);
         let is_moe = layer >= self.num_dense_layers || router_present(weights, layer);
         if !is_moe {
-            return run_dense_swiglu_ffn(layer, hidden_dim, dense_dim, norm_in, weights);
+            if seq_len == 1 {
+                return run_dense_swiglu_ffn_into(
+                    layer,
+                    hidden_dim,
+                    dense_dim,
+                    norm_in,
+                    weights,
+                    dense_scratch,
+                );
+            }
+            return run_dense_swiglu_ffn_prefill(
+                layer,
+                seq_len,
+                hidden_dim,
+                dense_dim,
+                norm_in,
+                weights,
+                dense_scratch,
+            );
         }
-        let mut out = vec![0.0_f32; hidden_dim];
-        let _ = dispatch_moe_ffn_strict(
-            &mut out,
-            norm_in,
-            layer,
-            self.num_experts,
-            self.num_experts_per_tok,
-            self.expert_ffn_dim,
-            weights,
-        )?;
-        Ok(out)
+        dense_scratch.ffn_out.resize(seq_len * hidden_dim, 0.0);
+        for t in 0..seq_len {
+            let mut out_tok = vec![0.0_f32; hidden_dim];
+            let _ = dispatch_moe_ffn_strict(
+                cache,
+                &mut out_tok,
+                &norm_in[t * hidden_dim..(t + 1) * hidden_dim],
+                layer,
+                self.num_experts,
+                self.num_experts_per_tok,
+                self.expert_ffn_dim,
+                weights,
+                dense_scratch,
+            )?;
+            dense_scratch.ffn_out[t * hidden_dim..(t + 1) * hidden_dim].copy_from_slice(&out_tok);
+        }
+        Ok(())
     }
 }
 
@@ -827,16 +1591,10 @@ impl ArchRecipe for Lfm2MoeRecipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let n_ctx = ctx.n_ctx();
-        run_prefill_with(ctx, "lfm2moe", |tok, pos, seq_len, kv, logits| {
-            self.base.execute_hybrid_token(
-                (tok, pos, seq_len, n_ctx),
-                logits,
-                kv,
-                weights,
-                |l, n, w| self.execute_layer_ffn(l, n, w),
-            )
-        })
+        self.base
+            .execute_hybrid_prefill(ctx, weights, |cache, layer, seq_len, norm_in, w, ds| {
+                self.execute_layer_ffn_batch(cache, layer, seq_len, norm_in, w, ds)
+            })
     }
 
     fn decode_step(
@@ -845,13 +1603,22 @@ impl ArchRecipe for Lfm2MoeRecipe {
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
         let n_ctx = ctx.n_ctx();
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let mut dense_scratch = DenseScratch::default();
+        let mut mamba_scratch = MambaScratch::default();
         run_decode_with(ctx, "lfm2moe", |tok, pos, kv, logits| {
             self.base.execute_hybrid_token(
+                cache,
                 (tok, pos, pos + 1, n_ctx),
                 logits,
                 kv,
                 weights,
-                |l, n, w| self.execute_layer_ffn(l, n, w),
+                &mut dense_scratch,
+                &mut mamba_scratch,
+                |layer, norm_in, w, ds| {
+                    self.execute_layer_ffn_batch(cache, layer, 1, norm_in, w, ds)
+                },
             )
         })
     }

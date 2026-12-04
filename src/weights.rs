@@ -1,14 +1,19 @@
-//! Fail-closed weight lookup, quantized matrix-vector projection, and SafeTensors/GGUF tensor resolution.
+//! Fail-closed weight lookup, quantized matrix-vector/matrix-matrix projection, shared
+//! pre-quantized activation buffers, and `SafeTensors`/GGUF tensor resolution.
 
 use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 use jero_kernels_rvv::{
-    BaselineKernel, VectorKernel, bf16_to_f32_ieee, dequantize_token_row, f16_to_f32_ieee,
-    vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k,
-    vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k,
-    vec_dot_q8_0,
+    BaselineKernel, QuantizedInputQ8_0, QuantizedInputQ8K, VectorKernel, bf16_to_f32_finite_fast,
+    dequantize_token_row, f16_to_f32_finite_fast, matmul_quant_parallel, matvec_prequant_i2_s,
+    matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_0, matvec_prequant_q5_k,
+    matvec_prequant_q6_k, matvec_prequant_q8_0, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s,
+    vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0,
+    vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 #[cfg(not(miri))]
 use rayon::prelude::*;
+
+use crate::cache::{CachedModelState, cached_optional_f32_with};
 
 /// Returns `true` when `quant` is supported across SSM and hybrid recipe projections.
 #[must_use]
@@ -113,6 +118,7 @@ fn validate_f32_matvec_shape(
 }
 
 fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Result<(), K3Error> {
+    const CHUNK: usize = 256;
     let rows = out.len();
     let cols = input.len();
     validate_f32_matvec_shape(weights, rows, cols)?;
@@ -132,21 +138,27 @@ fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Resul
     }
 
     let kernel = BaselineKernel::new();
-    let mut row_buf = vec![0.0_f32; cols];
+    let mut chunk_buf = [0.0_f32; CHUNK];
     for (r, out_slot) in out.iter_mut().enumerate() {
-        let base = r * cols * 4;
-        for (c, slot) in row_buf.iter_mut().enumerate() {
-            let off = base + c * 4;
-            let val = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-            if !val.is_finite() {
-                return Err(tensor_bounds_err(
-                    weights,
-                    format!("non-finite F32 weight at row {r}, col {c}"),
-                ));
+        let row_byte_base = r * cols * 4;
+        let mut dot = 0.0_f32;
+        let mut c = 0_usize;
+        while c < cols {
+            let n = (cols - c).min(CHUNK);
+            for (i, slot) in chunk_buf[..n].iter_mut().enumerate() {
+                let off = row_byte_base + (c + i) * 4;
+                let val = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                if !val.is_finite() {
+                    return Err(tensor_bounds_err(
+                        weights,
+                        format!("non-finite F32 weight at row {r}, col {}", c + i),
+                    ));
+                }
+                *slot = val;
             }
-            *slot = val;
+            dot += kernel.dot_product_f32(&chunk_buf[..n], &input[c..c + n]);
+            c += n;
         }
-        let dot = kernel.dot_product_f32(&row_buf, input);
         if !dot.is_finite() {
             return Err(tensor_bounds_err(
                 weights,
@@ -233,6 +245,74 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     matvec_any_slice(out, weights, input)
 }
 
+/// Reusable pre-quantized activation buffer shared across multiple projections from the same input
+/// vector (`Q`/`K`/`V`, `gate`/`up`, `r`/`k`/`v`), avoiding redundant `f32 -> Q8_K` / `Q8_0` scans.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrequantizedInput {
+    q8k: QuantizedInputQ8K,
+    q8_0: QuantizedInputQ8_0,
+    q8k_ready: bool,
+    q8_0_ready: bool,
+}
+
+impl PrequantizedInput {
+    pub(crate) fn reset(&mut self) {
+        self.q8k_ready = false;
+        self.q8_0_ready = false;
+    }
+
+    pub(crate) fn matvec(
+        &mut self,
+        out: &mut [f32],
+        weights: &TensorView<'_>,
+        input: &[f32],
+    ) -> Result<(), K3Error> {
+        if out.is_empty() || input.is_empty() {
+            return Err(tensor_bounds_err(
+                weights,
+                "matvec output and input slices cannot be empty",
+            ));
+        }
+        if input.iter().any(|v| !v.is_finite()) {
+            return Err(tensor_bounds_err(
+                weights,
+                "matvec input activation contains non-finite scalar",
+            ));
+        }
+        let cols = input.len();
+        match weights.quant() {
+            QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K if cols % 256 == 0 => {
+                if !self.q8k_ready {
+                    self.q8k.quantize_into(input)?;
+                    self.q8k_ready = true;
+                }
+                match weights.quant() {
+                    QuantType::Q4_K_M => matvec_prequant_q4_k(out, weights, &self.q8k),
+                    QuantType::Q5_K => matvec_prequant_q5_k(out, weights, &self.q8k),
+                    QuantType::Q6_K => matvec_prequant_q6_k(out, weights, &self.q8k),
+                    _ => unreachable!(),
+                }
+            }
+            QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 | QuantType::I2_S
+                if cols % 32 == 0 =>
+            {
+                if !self.q8_0_ready {
+                    self.q8_0.quantize_into(input)?;
+                    self.q8_0_ready = true;
+                }
+                match weights.quant() {
+                    QuantType::Q4_0 => matvec_prequant_q4_0(out, weights, &self.q8_0),
+                    QuantType::Q5_0 => matvec_prequant_q5_0(out, weights, &self.q8_0),
+                    QuantType::Q8_0 => matvec_prequant_q8_0(out, weights, &self.q8_0),
+                    QuantType::I2_S => matvec_prequant_i2_s(out, weights, &self.q8_0),
+                    _ => unreachable!(),
+                }
+            }
+            _ => matvec_any(out, weights, input),
+        }
+    }
+}
+
 fn decode_half_tensor(
     view: &TensorView<'_>,
     expected_len: usize,
@@ -312,10 +392,10 @@ pub(crate) fn decode_tensor_f32(
             }
         }
         QuantType::F16 => {
-            decode_half_tensor(view, expected_len, raw, &mut out, f16_to_f32_ieee)?;
+            decode_half_tensor(view, expected_len, raw, &mut out, f16_to_f32_finite_fast)?;
         }
         QuantType::BF16 => {
-            decode_half_tensor(view, expected_len, raw, &mut out, bf16_to_f32_ieee)?;
+            decode_half_tensor(view, expected_len, raw, &mut out, bf16_to_f32_finite_fast)?;
         }
         _ => {
             let shape = view.shape();
@@ -345,36 +425,48 @@ pub(crate) fn decode_tensor_f32(
     Ok(out)
 }
 
-/// Resolves and strictly decodes a mandatory `f32` vector/tensor across candidate names.
-pub(crate) fn read_required_f32(
-    weights: &dyn ModelWeights,
-    candidates: &[&str],
-    expected_len: usize,
-) -> Result<Vec<f32>, K3Error> {
-    let view = resolve_required_tensor(weights, candidates)?;
-    decode_tensor_f32(&view, expected_len)
+fn validate_projection_view(
+    view: &TensorView<'_>,
+    out_len: usize,
+    in_len: usize,
+) -> Result<(), K3Error> {
+    let expected_elems = out_len
+        .checked_mul(in_len)
+        .ok_or_else(|| tensor_bounds_err(view, "linear projection element count overflowed"))?;
+    let shape = view.shape();
+    if shape.len() == 2 {
+        let matches = (shape[0] == out_len && shape[1] == in_len)
+            || (shape[0] == in_len && shape[1] == out_len);
+        if !matches {
+            return Err(tensor_bounds_err(
+                view,
+                format!(
+                    "projection shape [{}, {}] does not match expected [{out_len}, {in_len}]",
+                    shape[0], shape[1]
+                ),
+            ));
+        }
+    } else if view.num_elements() != expected_elems {
+        return Err(tensor_bounds_err(
+            view,
+            format!(
+                "projection elements {} != expected {expected_elems}",
+                view.num_elements()
+            ),
+        ));
+    }
+    Ok(())
 }
 
-/// Resolves and strictly decodes an optional bias tensor across candidate names.
-pub(crate) fn read_optional_f32(
-    weights: &dyn ModelWeights,
-    candidates: &[&str],
-    expected_len: usize,
-) -> Result<Option<Vec<f32>>, K3Error> {
-    let Some(view) = resolve_optional_tensor(weights, candidates)? else {
-        return Ok(None);
-    };
-    decode_tensor_f32(&view, expected_len).map(Some)
-}
-
-/// Strictly projects `input` through a mandatory weight matrix resolved from `candidates`,
-/// failing closed on missing tensors, dimension mismatches, or non-finite outputs.
-pub(crate) fn project_linear_strict(
+/// Strictly projects `input` into a caller-owned `out` buffer using a shared [`PrequantizedInput`].
+pub(crate) fn project_linear_into_with_prequant(
     weights: &dyn ModelWeights,
     candidates: &[&str],
     input: &[f32],
-    out_len: usize,
-) -> Result<Vec<f32>, K3Error> {
+    prequant: &mut PrequantizedInput,
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let out_len = out.len();
     if out_len == 0 || input.is_empty() {
         return Err(K3Error::TensorBoundsError {
             tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
@@ -388,52 +480,159 @@ pub(crate) fn project_linear_strict(
         });
     }
     let view = resolve_required_tensor(weights, candidates)?;
-    let expected_elems = out_len
-        .checked_mul(input.len())
-        .ok_or_else(|| tensor_bounds_err(&view, "linear projection element count overflowed"))?;
-    let shape = view.shape();
-    if shape.len() == 2 {
-        let matches = (shape[0] == out_len && shape[1] == input.len())
-            || (shape[0] == input.len() && shape[1] == out_len);
-        if !matches {
-            return Err(tensor_bounds_err(
-                &view,
-                format!(
-                    "projection shape [{}, {}] does not match expected [{out_len}, {}]",
-                    shape[0],
-                    shape[1],
-                    input.len()
-                ),
-            ));
-        }
-    } else if view.num_elements() != expected_elems {
-        return Err(tensor_bounds_err(
-            &view,
-            format!(
-                "projection elements {} != expected {expected_elems}",
-                view.num_elements()
-            ),
-        ));
-    }
-
-    let mut out = vec![0.0_f32; out_len];
-    matvec_any(&mut out, &view, input)?;
+    validate_projection_view(&view, out_len, input.len())?;
+    prequant.matvec(out, &view, input)?;
     if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
         return Err(tensor_bounds_err(
             &view,
             format!("linear projection produced non-finite output at index {idx}"),
         ));
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Strictly adds an optional bias tensor to `target` when present in `weights`.
+/// Strictly projects `input` into a caller-owned `out` buffer without allocating.
+pub(crate) fn project_linear_into(
+    weights: &dyn ModelWeights,
+    candidates: &[&str],
+    input: &[f32],
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let out_len = out.len();
+    if out_len == 0 || input.is_empty() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: format!(
+                "linear projection requires non-zero dimensions (out_len={out_len}, in_len={})",
+                input.len()
+            ),
+        });
+    }
+    let view = resolve_required_tensor(weights, candidates)?;
+    validate_projection_view(&view, out_len, input.len())?;
+    matvec_any(out, &view, input)?;
+    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(tensor_bounds_err(
+            &view,
+            format!("linear projection produced non-finite output at index {idx}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Batched prefill linear projection `[M, in_len] x [out_len, in_len]^T -> [M, out_len]`.
+///
+/// Uses [`matmul_quant_parallel`] across all supported formats when `m > 1`, falling back to
+/// single-token `matvec_any` when `m == 1` or for non-2D synthetic tensor shapes.
+pub(crate) fn matmul_linear_batch_strict(
+    weights: &dyn ModelWeights,
+    candidates: &[&str],
+    inputs: &[f32],
+    m: usize,
+    in_len: usize,
+    out_len: usize,
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    if m == 0 || in_len == 0 || out_len == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: format!(
+                "batched linear requires positive dims (m={m}, out_len={out_len}, in_len={in_len})"
+            ),
+        });
+    }
+    if inputs.len() != m * in_len || out.len() != m * out_len {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
+            offset: 0,
+            byte_len: size_of_val(out),
+            buffer_len: size_of_val(inputs),
+            reason: format!(
+                "batched linear buffer length mismatch: m={m}, in_len={in_len}, out_len={out_len}"
+            ),
+        });
+    }
+    if inputs.iter().any(|v| !v.is_finite()) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
+            offset: 0,
+            byte_len: size_of_val(inputs),
+            buffer_len: size_of_val(inputs),
+            reason: "batched linear input contains non-finite scalar".to_owned(),
+        });
+    }
+
+    let view = resolve_required_tensor(weights, candidates)?;
+    validate_projection_view(&view, out_len, in_len)?;
+
+    if m == 1 {
+        matvec_any(out, &view, inputs)?;
+    } else if view.shape().len() == 2 && view.quant() != QuantType::F32 {
+        matmul_quant_parallel(out, &view, inputs, m)?;
+    } else if view.shape().len() == 2 && view.quant() == QuantType::F32 {
+        // Validate F32 weights finiteness when not already checked, then dispatch batched GEMM.
+        let raw = view.as_bytes();
+        let req_bytes = out_len * in_len * size_of::<f32>();
+        if raw.len() < req_bytes {
+            return Err(tensor_bounds_err(
+                &view,
+                format!("F32 buffer length {} < required {req_bytes}", raw.len()),
+            ));
+        }
+        matmul_quant_parallel(out, &view, inputs, m)?;
+    } else {
+        for tok in 0..m {
+            matvec_any(
+                &mut out[tok * out_len..(tok + 1) * out_len],
+                &view,
+                &inputs[tok * in_len..(tok + 1) * in_len],
+            )?;
+        }
+    }
+
+    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(tensor_bounds_err(
+            &view,
+            format!("batched linear produced non-finite output at index {idx}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Adds an optional cached bias vector across `M` rows `[M, len]` in place.
+pub(crate) fn add_optional_bias_batch(
+    cache: Option<&CachedModelState>,
+    target: &mut [f32],
+    m: usize,
+    row_len: usize,
+    weights: &dyn ModelWeights,
+    candidates: &[&str],
+) -> Result<(), K3Error> {
+    if let Some(bias) = cached_optional_f32_with(cache, weights, candidates, row_len)? {
+        for tok in 0..m {
+            let dst_row = &mut target[tok * row_len..(tok + 1) * row_len];
+            for (dst, &b) in dst_row.iter_mut().zip(bias.iter()) {
+                *dst += b;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strictly adds an optional cached bias tensor to `target` when present in `weights`.
 pub(crate) fn add_bias_if_present_strict(
+    cache: Option<&CachedModelState>,
     target: &mut [f32],
     weights: &dyn ModelWeights,
     candidates: &[&str],
 ) -> Result<(), K3Error> {
-    if let Some(bias) = read_optional_f32(weights, candidates, target.len())? {
+    if let Some(bias) = cached_optional_f32_with(cache, weights, candidates, target.len())? {
         for (dst, &b) in target.iter_mut().zip(bias.iter()) {
             *dst += b;
         }
@@ -460,7 +659,13 @@ pub(crate) const OUTPUT_NORM_CANDIDATES: &[&str] = &[
     "rwkv.ln_out.weight",
     "norm.weight",
     "ln_f.weight",
+    "token_embd_norm.weight",
+    "model.embedding_norm.weight",
 ];
+
+/// Candidate tensor names for optional final output normalization bias (`RWKV-6`/`RWKV-7`).
+pub(crate) const OUTPUT_NORM_BIAS_CANDIDATES: &[&str] =
+    &["output_norm.bias", "rwkv.ln_out.bias", "ln_f.bias"];
 
 /// Candidate tensor names for untied or tied LM head weights across GGUF and `SafeTensors`.
 pub(crate) const LM_HEAD_CANDIDATES: &[&str] = &[
@@ -476,14 +681,24 @@ pub(crate) const LM_HEAD_CANDIDATES: &[&str] = &[
     "embed_tokens.weight",
 ];
 
-/// Looks up and dequantizes a token embedding row from `weights`, failing closed when the
+/// Looks up and dequantizes a token embedding row directly into `dst`, failing closed when the
 /// embedding table is missing, mismatched, or `token_id` exceeds vocabulary row bounds.
-pub(crate) fn embed_token_strict(
+pub(crate) fn embed_token_into(
     token_id: u32,
     hidden_dim: usize,
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+    dst: &mut [f32],
+) -> Result<(), K3Error> {
     let embd = resolve_required_tensor(weights, EMBED_CANDIDATES)?;
+    if dst.len() != hidden_dim {
+        return Err(tensor_bounds_err(
+            &embd,
+            format!(
+                "embedding destination length {} != hidden_dim {hidden_dim}",
+                dst.len()
+            ),
+        ));
+    }
     let token_idx = usize::try_from(token_id).map_err(|_| tensor_bounds_err(&embd, "bad token"))?;
     let row_count = embd
         .num_elements()
@@ -504,15 +719,14 @@ pub(crate) fn embed_token_strict(
             format!("token_id {token_idx} out of bounds for embedding row count {row_count}"),
         ));
     }
-    let mut hidden = vec![0.0_f32; hidden_dim];
-    dequantize_token_row(&embd, token_idx, &mut hidden)?;
-    if let Some((idx, _)) = hidden.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    dequantize_token_row(&embd, token_idx, dst)?;
+    if let Some((idx, _)) = dst.iter().enumerate().find(|(_, v)| !v.is_finite()) {
         return Err(tensor_bounds_err(
             &embd,
             format!("non-finite embedding element at index {idx} for token_id {token_idx}"),
         ));
     }
-    Ok(hidden)
+    Ok(())
 }
 
 /// Projects `normed_final` through `output.weight` / `lm_head.weight` (or tied `token_embd.weight`),

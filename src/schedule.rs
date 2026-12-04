@@ -296,7 +296,22 @@ pub fn estimate_hybrid_recurrent_bytes_per_layer(
     } else {
         "hybrid ssm state bytes overflowed usize"
     };
-    hybrid_recurrent_slot_floats(arch, hidden_dim, d_inner, d_conv, d_state, l_cache)
+    let base_floats =
+        hybrid_recurrent_slot_floats(arch, hidden_dim, d_inner, d_conv, d_state, l_cache);
+    let extra_xbc_conv = if !matches!(arch, "lfm2" | "lfm2moe")
+        && let Some(groups) = metadata.ssm_group_count()
+    {
+        groups
+            .max(1)
+            .checked_mul(2)
+            .and_then(|g| g.checked_mul(d_state))
+            .and_then(|bc| bc.checked_mul(d_conv - 1))
+    } else {
+        Some(0)
+    };
+    base_floats
+        .zip(extra_xbc_conv)
+        .and_then(|(b, e)| b.checked_add(e))
         .and_then(|floats| floats.checked_mul(size_of::<f32>()))
         .ok_or_else(|| overflow(err_msg))
 }

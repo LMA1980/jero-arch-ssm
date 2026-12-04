@@ -1,14 +1,21 @@
-//! Dense IBM `Granite` (`granite`) execution recipe with calibrated scaling multipliers.
+//! Dense IBM `Granite` (`granite`) execution recipe with calibrated scaling multipliers,
+//! cached 1D weights, shared pre-quantized `Q8` decode, and batched prefill GEMM.
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
+use jero_kernels_rvv::RopeType;
 
+use crate::cache::{
+    CachedLayerFlags, CachedModelState, cached_layer_flags_with, cached_required_f32_with,
+    model_cache_for,
+};
 use crate::dense::{
-    DenseAttnLayerSpec, even_head_dim, finalize_scaled_logits, rmsnorm_standard, run_decode_with,
-    run_dense_attention_sublayer_scaled, run_dense_swiglu_ffn, run_prefill_with,
+    DenseAttnLayerSpec, DenseScratch, even_head_dim, finalize_scaled_logits, rmsnorm_standard,
+    run_decode_with, run_dense_attention_prefill_scaled, run_dense_attention_sublayer_scaled,
+    run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
 };
 use crate::weights::{
-    add_bias_if_present_strict, embed_token_strict, has_any_tensor, is_supported_quant,
-    read_required_f32,
+    add_bias_if_present_strict, add_optional_bias_batch, embed_token_into, has_any_tensor,
+    is_supported_quant,
 };
 
 /// Execution recipe for dense IBM `Granite` (`granite` — Granite 3 / `Granite-4.1-Guardian-8B`)
@@ -34,6 +41,8 @@ pub struct GraniteRecipe {
     pub rms_eps: f32,
     /// `RoPE` base frequency.
     pub rope_theta: f32,
+    /// `RoPE` memory layout (`Norm` for GGUF Granite checkpoints, `NeoX` for unpermuted HF).
+    pub rope_type: RopeType,
     /// Multiplier applied to input token embeddings (`granite.embedding_scale`).
     pub embedding_scale: f32,
     /// Multiplier applied to residual branch deltas (`granite.residual_scale`).
@@ -64,6 +73,7 @@ impl GraniteRecipe {
             vocab_size: 49_155,
             rms_eps: 1e-5,
             rope_theta: 10_000.0,
+            rope_type: RopeType::Norm,
             embedding_scale: 1.0,
             residual_scale: 1.0,
             attention_scale: None,
@@ -71,15 +81,7 @@ impl GraniteRecipe {
         }
     }
 
-    fn execute_single_token(
-        &self,
-        tok: u32,
-        pos: usize,
-        seq_len: usize,
-        logits: &mut [f32],
-        kv_cache: &mut [f32],
-        weights: &dyn ModelWeights,
-    ) -> Result<(), K3Error> {
+    fn validate_scales(&self) -> Result<(), K3Error> {
         if !self.embedding_scale.is_finite()
             || !self.residual_scale.is_finite()
             || !self.logit_scale.is_finite()
@@ -90,23 +92,68 @@ impl GraniteRecipe {
                 reason: "Granite scaling multipliers must be finite".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    fn layer_flags(
+        cache: Option<&CachedModelState>,
+        weights: &dyn ModelWeights,
+        layer: usize,
+    ) -> CachedLayerFlags {
+        cached_layer_flags_with(cache, layer, || {
+            let qb_g = format!("blk.{layer}.attn_q.bias");
+            let kb_g = format!("blk.{layer}.attn_k.bias");
+            let vb_g = format!("blk.{layer}.attn_v.bias");
+            let qb_h = format!("model.layers.{layer}.self_attn.q_proj.bias");
+            let kb_h = format!("model.layers.{layer}.self_attn.k_proj.bias");
+            let vb_h = format!("model.layers.{layer}.self_attn.v_proj.bias");
+            let db_g = format!("blk.{layer}.ffn_down.bias");
+            let db_h = format!("model.layers.{layer}.mlp.down_proj.bias");
+            CachedLayerFlags {
+                use_qk_norm: false,
+                use_qkv_bias: has_any_tensor(weights, &[&qb_g, &kb_g, &vb_g, &qb_h, &kb_h, &vb_h]),
+                has_ffn_down_bias: has_any_tensor(weights, &[&db_g, &db_h]),
+            }
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-token Granite decode uses model multipliers, KV slice, weights, cache, and scratch"
+    )]
+    fn execute_single_token(
+        &self,
+        cache: Option<&CachedModelState>,
+        tok: u32,
+        pos: usize,
+        seq_len: usize,
+        logits: &mut [f32],
+        kv_cache: &mut [f32],
+        weights: &dyn ModelWeights,
+        scratch: &mut DenseScratch,
+    ) -> Result<(), K3Error> {
+        self.validate_scales()?;
         let hidden_dim = self.hidden_dim.max(2);
         let head_d_even = even_head_dim(self.head_dim);
         let n_kv = self.n_heads_kv.max(1);
         let num_layers = self.num_layers.max(1);
 
-        let attn_spec = DenseAttnLayerSpec {
+        let base_spec = DenseAttnLayerSpec {
             ffn_dim: self.ffn_dim.max(4),
             n_heads_q: self.n_heads_q.max(1),
             n_heads_kv: n_kv,
             head_dim: head_d_even,
             rms_eps: self.rms_eps,
             rope_theta: self.rope_theta,
+            rope_type: self.rope_type,
+            use_rope: true,
             use_qkv_bias: false,
             use_qk_norm: false,
         };
 
-        let mut hidden = embed_token_strict(tok, hidden_dim, weights)?;
+        let mut hidden = vec![0.0_f32; hidden_dim];
+        let mut norm_ffn_buf = vec![0.0_f32; hidden_dim];
+        embed_token_into(tok, hidden_dim, weights, &mut hidden)?;
         if (self.embedding_scale - 1.0).abs() > f32::EPSILON {
             for h in &mut hidden {
                 *h *= self.embedding_scale;
@@ -115,21 +162,16 @@ impl GraniteRecipe {
 
         let layer_stride = kv_cache.len() / num_layers;
         for layer in 0..num_layers {
-            let mut layer_spec = attn_spec;
-            let qb_g = format!("blk.{layer}.attn_q.bias");
-            let kb_g = format!("blk.{layer}.attn_k.bias");
-            let vb_g = format!("blk.{layer}.attn_v.bias");
-            let qb_h = format!("model.layers.{layer}.self_attn.q_proj.bias");
-            let kb_h = format!("model.layers.{layer}.self_attn.k_proj.bias");
-            let vb_h = format!("model.layers.{layer}.self_attn.v_proj.bias");
-            layer_spec.use_qkv_bias =
-                has_any_tensor(weights, &[&qb_g, &kb_g, &vb_g, &qb_h, &kb_h, &vb_h]);
+            let flags = Self::layer_flags(cache, weights, layer);
+            let mut layer_spec = base_spec;
+            layer_spec.use_qkv_bias = flags.use_qkv_bias;
             let layer_kv = if layer_stride > 0 && (layer + 1) * layer_stride <= kv_cache.len() {
                 &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride]
             } else {
                 &mut kv_cache[..0]
             };
             run_dense_attention_sublayer_scaled(
+                cache,
                 layer_spec,
                 layer,
                 pos,
@@ -139,26 +181,236 @@ impl GraniteRecipe {
                 weights,
                 self.attention_scale,
                 self.residual_scale,
+                scratch,
             )?;
 
             let ffn_norm_g = format!("blk.{layer}.ffn_norm.weight");
             let ffn_norm_hf = format!("model.layers.{layer}.post_attention_layernorm.weight");
-            let ffn_norm_w = read_required_f32(weights, &[&ffn_norm_g, &ffn_norm_hf], hidden_dim)?;
-            let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-            rmsnorm_standard(&mut norm_ffn_in, &hidden, &ffn_norm_w, self.rms_eps)?;
-            let mut ffn_out =
-                run_dense_swiglu_ffn(layer, hidden_dim, attn_spec.ffn_dim, &norm_ffn_in, weights)?;
-            let down_b_g = format!("blk.{layer}.ffn_down.bias");
-            let down_b_hf = format!("model.layers.{layer}.mlp.down_proj.bias");
-            add_bias_if_present_strict(&mut ffn_out, weights, &[&down_b_g, &down_b_hf])?;
-            for (h, &f) in hidden.iter_mut().zip(ffn_out.iter()) {
+            let ffn_norm_w =
+                cached_required_f32_with(cache, weights, &[&ffn_norm_g, &ffn_norm_hf], hidden_dim)?;
+            rmsnorm_standard(&mut norm_ffn_buf, &hidden, &ffn_norm_w, self.rms_eps)?;
+            run_dense_swiglu_ffn_into(
+                layer,
+                hidden_dim,
+                base_spec.ffn_dim,
+                &norm_ffn_buf,
+                weights,
+                scratch,
+            )?;
+            if flags.has_ffn_down_bias {
+                let down_b_g = format!("blk.{layer}.ffn_down.bias");
+                let down_b_hf = format!("model.layers.{layer}.mlp.down_proj.bias");
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.ffn_out,
+                    weights,
+                    &[&down_b_g, &down_b_hf],
+                )?;
+            }
+            for (h, &f) in hidden.iter_mut().zip(scratch.ffn_out.iter()) {
                 *h += f * self.residual_scale;
             }
         }
 
         if !logits.is_empty() {
-            finalize_scaled_logits(&hidden, self.rms_eps, self.logit_scale, logits, weights)?;
+            finalize_scaled_logits(
+                cache,
+                &hidden,
+                self.rms_eps,
+                self.logit_scale,
+                false,
+                logits,
+                weights,
+                &mut scratch.norm_hidden,
+            )?;
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched Granite prefill runs embedding scaling, batched GQA/FFN GEMMs, and scaled residual logits"
+    )]
+    fn execute_batched_prefill(
+        &self,
+        ctx: &mut ExecutionContext<'_>,
+        weights: &dyn ModelWeights,
+    ) -> Result<(), K3Error> {
+        self.validate_scales()?;
+        let prompt = ctx
+            .jump_forward_tokens()
+            .unwrap_or_else(|| ctx.prompt_tokens())
+            .to_vec();
+        if prompt.is_empty() {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "granite".to_owned(),
+                reason: "prefill prompt_tokens cannot be empty".to_owned(),
+            });
+        }
+        let seq_len = prompt.len();
+        let start_pos = ctx.position();
+        let end_pos = start_pos
+            .checked_add(seq_len)
+            .ok_or(K3Error::ContextLengthExceeded {
+                requested_tokens: usize::MAX,
+                max_context_tokens: ctx.n_ctx(),
+            })?;
+        if end_pos > ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: end_pos,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let mut scratch = DenseScratch::default();
+
+        if seq_len == 1 {
+            let logits_len = ctx.logits().len();
+            let compute_logits = ctx.compute_logits();
+            let mut step_logits = if compute_logits && logits_len > 0 {
+                vec![0.0_f32; logits_len]
+            } else {
+                Vec::new()
+            };
+            self.execute_single_token(
+                cache,
+                prompt[0],
+                start_pos,
+                end_pos,
+                &mut step_logits,
+                ctx.kv_cache_mut(),
+                weights,
+                &mut scratch,
+            )?;
+            if compute_logits && logits_len > 0 {
+                ctx.logits_mut().copy_from_slice(&step_logits);
+            }
+            let _ = ctx.advance_position(1)?;
+            return Ok(());
+        }
+
+        let hidden_dim = self.hidden_dim.max(2);
+        let ffn_dim = self.ffn_dim.max(4);
+        let head_d_even = even_head_dim(self.head_dim);
+        let n_kv = self.n_heads_kv.max(1);
+        let num_layers = self.num_layers.max(1);
+
+        let mut h_seq = vec![0.0_f32; seq_len * hidden_dim];
+        for (t, &tok) in prompt.iter().enumerate() {
+            embed_token_into(
+                tok,
+                hidden_dim,
+                weights,
+                &mut h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+            )?;
+        }
+        if (self.embedding_scale - 1.0).abs() > f32::EPSILON {
+            for h in &mut h_seq {
+                *h *= self.embedding_scale;
+            }
+        }
+
+        let base_spec = DenseAttnLayerSpec {
+            ffn_dim,
+            n_heads_q: self.n_heads_q.max(1),
+            n_heads_kv: n_kv,
+            head_dim: head_d_even,
+            rms_eps: self.rms_eps,
+            rope_theta: self.rope_theta,
+            rope_type: self.rope_type,
+            use_rope: true,
+            use_qkv_bias: false,
+            use_qk_norm: false,
+        };
+
+        let compute_logits = ctx.compute_logits();
+        let logits_len = ctx.logits().len();
+        let layer_stride = ctx.kv_cache().len() / num_layers;
+        let mut norm_ffn_seq = vec![0.0_f32; seq_len * hidden_dim];
+
+        for layer in 0..num_layers {
+            let flags = Self::layer_flags(cache, weights, layer);
+            let mut layer_spec = base_spec;
+            layer_spec.use_qkv_bias = flags.use_qkv_bias;
+            let kv_slice = ctx.kv_cache_mut();
+            let layer_kv = if layer_stride > 0 && (layer + 1) * layer_stride <= kv_slice.len() {
+                &mut kv_slice[layer * layer_stride..(layer + 1) * layer_stride]
+            } else {
+                &mut kv_slice[..0]
+            };
+
+            run_dense_attention_prefill_scaled(
+                cache,
+                layer_spec,
+                layer,
+                start_pos,
+                seq_len,
+                hidden_dim,
+                &mut h_seq,
+                layer_kv,
+                weights,
+                self.attention_scale,
+                self.residual_scale,
+                &mut scratch,
+            )?;
+
+            let ffn_norm_g = format!("blk.{layer}.ffn_norm.weight");
+            let ffn_norm_hf = format!("model.layers.{layer}.post_attention_layernorm.weight");
+            let ffn_norm_w =
+                cached_required_f32_with(cache, weights, &[&ffn_norm_g, &ffn_norm_hf], hidden_dim)?;
+            for t in 0..seq_len {
+                rmsnorm_standard(
+                    &mut norm_ffn_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                    &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                    &ffn_norm_w,
+                    self.rms_eps,
+                )?;
+            }
+            run_dense_swiglu_ffn_prefill(
+                layer,
+                seq_len,
+                hidden_dim,
+                ffn_dim,
+                &norm_ffn_seq,
+                weights,
+                &mut scratch,
+            )?;
+            if flags.has_ffn_down_bias {
+                let down_b_g = format!("blk.{layer}.ffn_down.bias");
+                let down_b_hf = format!("model.layers.{layer}.mlp.down_proj.bias");
+                add_optional_bias_batch(
+                    cache,
+                    &mut scratch.ffn_out,
+                    seq_len,
+                    hidden_dim,
+                    weights,
+                    &[&down_b_g, &down_b_hf],
+                )?;
+            }
+            for (h, &f) in h_seq.iter_mut().zip(scratch.ffn_out.iter()) {
+                *h += f * self.residual_scale;
+            }
+        }
+
+        if compute_logits && logits_len > 0 {
+            let mut final_logits = vec![0.0_f32; logits_len];
+            let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
+            finalize_scaled_logits(
+                cache,
+                last_hidden,
+                self.rms_eps,
+                self.logit_scale,
+                false,
+                &mut final_logits,
+                weights,
+                &mut scratch.norm_hidden[..hidden_dim],
+            )?;
+            ctx.logits_mut().copy_from_slice(&final_logits);
+        }
+
+        let _ = ctx.advance_position(seq_len)?;
         Ok(())
     }
 }
@@ -177,9 +429,7 @@ impl ArchRecipe for GraniteRecipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        run_prefill_with(ctx, "granite", |tok, pos, seq_len, kv, logits| {
-            self.execute_single_token(tok, pos, seq_len, logits, kv, weights)
-        })
+        self.execute_batched_prefill(ctx, weights)
     }
 
     fn decode_step(
@@ -187,8 +437,11 @@ impl ArchRecipe for GraniteRecipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let mut scratch = DenseScratch::default();
         run_decode_with(ctx, "granite", |tok, pos, kv, logits| {
-            self.execute_single_token(tok, pos, pos + 1, logits, kv, weights)
+            self.execute_single_token(cache, tok, pos, pos + 1, logits, kv, weights, &mut scratch)
         })
     }
 }

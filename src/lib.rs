@@ -7,6 +7,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod arena;
+mod cache;
 mod dense;
 pub mod granite;
 pub mod hybrid;

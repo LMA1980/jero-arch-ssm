@@ -1,13 +1,17 @@
-//! Self-contained normalization, attention, `SwiGLU` FFN, `MoE` routing, and step helpers.
+//! Self-contained normalization, attention, `SwiGLU` FFN, `MoE` routing, reusable scratch buffers,
+//! and batched prefill helpers.
 
 use jero_core::{ExecutionContext, K3Error, ModelWeights};
 use jero_kernels_rvv::{
-    BaselineKernel, VectorKernel, apply_rope_inplace, gqa_causal_attention_f32, swiglu_f32,
+    BaselineKernel, RopeType, VectorKernel, apply_rope_inplace_with_layout,
+    gqa_causal_attention_f32, layernorm_f32, swiglu_f32,
 };
 
+use crate::cache::{CachedModelState, cached_optional_f32_with, cached_required_f32_with};
 use crate::weights::{
-    OUTPUT_NORM_CANDIDATES, add_bias_if_present_strict, has_any_tensor, matvec_any,
-    project_linear_strict, project_lm_head_strict, read_optional_f32, read_required_f32,
+    OUTPUT_NORM_BIAS_CANDIDATES, OUTPUT_NORM_CANDIDATES, PrequantizedInput,
+    add_bias_if_present_strict, add_optional_bias_batch, matmul_linear_batch_strict, matvec_any,
+    project_linear_into, project_linear_into_with_prequant, project_lm_head_strict,
     resolve_expert_matrix_strict, resolve_required_tensor, tensor_bounds_err,
 };
 
@@ -29,6 +33,8 @@ pub(crate) struct DenseAttnLayerSpec {
     pub(crate) head_dim: usize,
     pub(crate) rms_eps: f32,
     pub(crate) rope_theta: f32,
+    pub(crate) rope_type: RopeType,
+    pub(crate) use_rope: bool,
     pub(crate) use_qkv_bias: bool,
     pub(crate) use_qk_norm: bool,
 }
@@ -40,6 +46,75 @@ struct GqaHeadDims {
     head_dim: usize,
 }
 
+/// Reusable scratch buffers shared across layers during single-token decode and batched prefill.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DenseScratch {
+    pub(crate) norm_hidden: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) proj_attn: Vec<f32>,
+    pub(crate) norm_ffn_in: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) act: Vec<f32>,
+    pub(crate) ffn_out: Vec<f32>,
+    pub(crate) head_tmp: Vec<f32>,
+    pub(crate) expert_out: Vec<f32>,
+    pub(crate) router_logits: Vec<f32>,
+    pub(crate) prequant: PrequantizedInput,
+}
+
+impl DenseScratch {
+    pub(crate) fn resize_single(
+        &mut self,
+        hidden_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        head_dim: usize,
+    ) {
+        self.norm_hidden.resize(hidden_dim, 0.0);
+        self.q.resize(q_dim, 0.0);
+        self.k.resize(kv_dim, 0.0);
+        self.v.resize(kv_dim, 0.0);
+        self.attn_out.resize(q_dim, 0.0);
+        self.proj_attn.resize(hidden_dim, 0.0);
+        self.norm_ffn_in.resize(hidden_dim, 0.0);
+        self.gate.resize(ffn_dim, 0.0);
+        self.up.resize(ffn_dim, 0.0);
+        self.act.resize(ffn_dim, 0.0);
+        self.ffn_out.resize(hidden_dim, 0.0);
+        self.head_tmp.resize(head_dim, 0.0);
+        self.expert_out.resize(hidden_dim, 0.0);
+    }
+
+    pub(crate) fn resize_batch(
+        &mut self,
+        seq_len: usize,
+        hidden_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        head_dim: usize,
+    ) {
+        self.norm_hidden.resize(seq_len * hidden_dim, 0.0);
+        self.q.resize(seq_len * q_dim, 0.0);
+        self.k.resize(seq_len * kv_dim, 0.0);
+        self.v.resize(seq_len * kv_dim, 0.0);
+        self.attn_out.resize(seq_len * q_dim, 0.0);
+        self.proj_attn.resize(seq_len * hidden_dim, 0.0);
+        self.norm_ffn_in.resize(seq_len * hidden_dim, 0.0);
+        self.gate.resize(seq_len * ffn_dim, 0.0);
+        self.up.resize(seq_len * ffn_dim, 0.0);
+        self.act.resize(seq_len * ffn_dim, 0.0);
+        self.ffn_out.resize(seq_len * hidden_dim, 0.0);
+        self.head_tmp.resize(head_dim, 0.0);
+        self.expert_out.resize(hidden_dim, 0.0);
+    }
+}
+
 pub(crate) fn rmsnorm_standard(
     output: &mut [f32],
     input: &[f32],
@@ -49,13 +124,28 @@ pub(crate) fn rmsnorm_standard(
     BaselineKernel::new().rmsnorm(output, input, weight, eps)
 }
 
+pub(crate) fn layernorm_optional_bias(
+    output: &mut [f32],
+    input: &[f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Result<(), K3Error> {
+    layernorm_f32(output, input, weight, bias, eps)
+}
+
 fn apply_per_head_standard_rmsnorm(
     heads: &mut [f32],
     head_dim: usize,
     weight: &[f32],
     eps: f32,
+    head_tmp: &mut [f32],
 ) -> Result<(), K3Error> {
-    if head_dim == 0 || weight.len() != head_dim || heads.len() % head_dim != 0 {
+    if head_dim == 0
+        || weight.len() != head_dim
+        || heads.len() % head_dim != 0
+        || head_tmp.len() < head_dim
+    {
         return Err(K3Error::TensorBoundsError {
             tensor_name: "qk_norm".to_owned(),
             offset: 0,
@@ -69,14 +159,18 @@ fn apply_per_head_standard_rmsnorm(
         });
     }
     let kernel = BaselineKernel::new();
-    let mut tmp = vec![0.0_f32; head_dim];
+    let tmp = &mut head_tmp[..head_dim];
     for head in heads.chunks_exact_mut(head_dim) {
-        kernel.rmsnorm(&mut tmp, head, weight, eps)?;
-        head.copy_from_slice(&tmp);
+        kernel.rmsnorm(tmp, head, weight, eps)?;
+        head.copy_from_slice(tmp);
     }
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "causal GQA helper accepts split Q/K/V, layer KV ring, position, dims, scale override, and output"
+)]
 fn run_gqa_causal_with_cache_scaled(
     q: &[f32],
     k: &[f32],
@@ -85,15 +179,14 @@ fn run_gqa_causal_with_cache_scaled(
     pos: usize,
     dims: GqaHeadDims,
     attn_scale_override: Option<f32>,
-) -> Result<Vec<f32>, K3Error> {
-    let q_dim = q.len();
+    attn_out: &mut [f32],
+) -> Result<(), K3Error> {
     let kv_dim = k.len();
     #[expect(
         clippy::cast_precision_loss,
         reason = "head_dim fits comfortably in f32"
     )]
     let scale = attn_scale_override.unwrap_or_else(|| 1.0_f32 / (dims.head_dim as f32).sqrt());
-    let mut attn_out = vec![0.0_f32; q_dim];
 
     let capacity_slots = layer_kv.len().checked_div(2 * kv_dim.max(1)).unwrap_or(0);
     if capacity_slots > 0 {
@@ -104,7 +197,7 @@ fn run_gqa_causal_with_cache_scaled(
         k_ring[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(k);
         v_ring[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(v);
         gqa_causal_attention_f32(
-            &mut attn_out,
+            attn_out,
             q,
             &k_ring[..active_len * kv_dim],
             &v_ring[..active_len * kv_dim],
@@ -116,7 +209,7 @@ fn run_gqa_causal_with_cache_scaled(
         )?;
     } else {
         gqa_causal_attention_f32(
-            &mut attn_out,
+            attn_out,
             q,
             k,
             v,
@@ -127,14 +220,16 @@ fn run_gqa_causal_with_cache_scaled(
             scale,
         )?;
     }
-    Ok(attn_out)
+    Ok(())
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared GQA attention helper supports Granite explicit attention_scale and residual_scale multipliers"
+    clippy::too_many_lines,
+    reason = "shared GQA attention helper supports Granite explicit attention_scale, residual_scale, caching, and pre-quantized QKV"
 )]
 pub(crate) fn run_dense_attention_sublayer_scaled(
+    cache: Option<&CachedModelState>,
     spec: DenseAttnLayerSpec,
     layer: usize,
     pos: usize,
@@ -144,19 +239,26 @@ pub(crate) fn run_dense_attention_sublayer_scaled(
     weights: &dyn ModelWeights,
     attn_scale_override: Option<f32>,
     residual_scale: f32,
+    scratch: &mut DenseScratch,
 ) -> Result<(), K3Error> {
     let hidden_dim = hidden.len();
     let attn_norm_gguf = format!("blk.{layer}.attn_norm.weight");
     let attn_norm_hf = format!("model.layers.{layer}.input_layernorm.weight");
-    let attn_norm_w = read_required_f32(weights, &[&attn_norm_gguf, &attn_norm_hf], hidden_dim)?;
-    let mut norm_hidden = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
+    let attn_norm_w = cached_required_f32_with(
+        cache,
+        weights,
+        &[&attn_norm_gguf, &attn_norm_hf],
+        hidden_dim,
+    )?;
 
     let head_d_even = even_head_dim(spec.head_dim);
     let n_q = spec.n_heads_q.max(1);
     let n_kv = spec.n_heads_kv.max(1);
     let q_dim = n_q * head_d_even;
     let kv_dim = n_kv * head_d_even;
+    scratch.resize_single(hidden_dim, q_dim, kv_dim, spec.ffn_dim.max(4), head_d_even);
+
+    rmsnorm_standard(&mut scratch.norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
 
     let q_gguf = format!("blk.{layer}.attn_q.weight");
     let q_hf = format!("model.layers.{layer}.self_attn.q_proj.weight");
@@ -167,9 +269,28 @@ pub(crate) fn run_dense_attention_sublayer_scaled(
     let o_gguf = format!("blk.{layer}.attn_output.weight");
     let o_hf = format!("model.layers.{layer}.self_attn.o_proj.weight");
 
-    let mut q = project_linear_strict(weights, &[&q_gguf, &q_hf], &norm_hidden, q_dim)?;
-    let mut k = project_linear_strict(weights, &[&k_gguf, &k_hf], &norm_hidden, kv_dim)?;
-    let mut v = project_linear_strict(weights, &[&v_gguf, &v_hf], &norm_hidden, kv_dim)?;
+    scratch.prequant.reset();
+    project_linear_into_with_prequant(
+        weights,
+        &[&q_gguf, &q_hf],
+        &scratch.norm_hidden,
+        &mut scratch.prequant,
+        &mut scratch.q,
+    )?;
+    project_linear_into_with_prequant(
+        weights,
+        &[&k_gguf, &k_hf],
+        &scratch.norm_hidden,
+        &mut scratch.prequant,
+        &mut scratch.k,
+    )?;
+    project_linear_into_with_prequant(
+        weights,
+        &[&v_gguf, &v_hf],
+        &scratch.norm_hidden,
+        &mut scratch.prequant,
+        &mut scratch.v,
+    )?;
 
     if spec.use_qkv_bias {
         let qb_g = format!("blk.{layer}.attn_q.bias");
@@ -178,9 +299,9 @@ pub(crate) fn run_dense_attention_sublayer_scaled(
         let kb_h = format!("model.layers.{layer}.self_attn.k_proj.bias");
         let vb_g = format!("blk.{layer}.attn_v.bias");
         let vb_h = format!("model.layers.{layer}.self_attn.v_proj.bias");
-        add_bias_if_present_strict(&mut q, weights, &[&qb_g, &qb_h])?;
-        add_bias_if_present_strict(&mut k, weights, &[&kb_g, &kb_h])?;
-        add_bias_if_present_strict(&mut v, weights, &[&vb_g, &vb_h])?;
+        add_bias_if_present_strict(cache, &mut scratch.q, weights, &[&qb_g, &qb_h])?;
+        add_bias_if_present_strict(cache, &mut scratch.k, weights, &[&kb_g, &kb_h])?;
+        add_bias_if_present_strict(cache, &mut scratch.v, weights, &[&vb_g, &vb_h])?;
     }
 
     if spec.use_qk_norm {
@@ -188,33 +309,52 @@ pub(crate) fn run_dense_attention_sublayer_scaled(
         let qn_h = format!("model.layers.{layer}.self_attn.q_layernorm.weight");
         let kn_g = format!("blk.{layer}.attn_k_norm.weight");
         let kn_h = format!("model.layers.{layer}.self_attn.k_layernorm.weight");
-        let q_norm_w = read_required_f32(weights, &[&qn_g, &qn_h], head_d_even)?;
-        let k_norm_w = read_required_f32(weights, &[&kn_g, &kn_h], head_d_even)?;
-        apply_per_head_standard_rmsnorm(&mut q, head_d_even, &q_norm_w, spec.rms_eps)?;
-        apply_per_head_standard_rmsnorm(&mut k, head_d_even, &k_norm_w, spec.rms_eps)?;
+        let q_norm_w = cached_required_f32_with(cache, weights, &[&qn_g, &qn_h], head_d_even)?;
+        let k_norm_w = cached_required_f32_with(cache, weights, &[&kn_g, &kn_h], head_d_even)?;
+        apply_per_head_standard_rmsnorm(
+            &mut scratch.q,
+            head_d_even,
+            &q_norm_w,
+            spec.rms_eps,
+            &mut scratch.head_tmp,
+        )?;
+        apply_per_head_standard_rmsnorm(
+            &mut scratch.k,
+            head_d_even,
+            &k_norm_w,
+            spec.rms_eps,
+            &mut scratch.head_tmp,
+        )?;
     }
 
-    apply_rope_inplace(
-        &mut q,
-        head_d_even,
-        pos,
-        seq_len.max(pos + 1),
-        spec.rope_theta,
-        None,
-    )?;
-    apply_rope_inplace(
-        &mut k,
-        head_d_even,
-        pos,
-        seq_len.max(pos + 1),
-        spec.rope_theta,
-        None,
-    )?;
+    if spec.use_rope {
+        let rope_seq = seq_len.max(pos + 1);
+        apply_rope_inplace_with_layout(
+            &mut scratch.q,
+            head_d_even,
+            head_d_even,
+            spec.rope_type,
+            pos,
+            rope_seq,
+            spec.rope_theta,
+            None,
+        )?;
+        apply_rope_inplace_with_layout(
+            &mut scratch.k,
+            head_d_even,
+            head_d_even,
+            spec.rope_type,
+            pos,
+            rope_seq,
+            spec.rope_theta,
+            None,
+        )?;
+    }
 
-    let attn_out = run_gqa_causal_with_cache_scaled(
-        &q,
-        &k,
-        &v,
+    run_gqa_causal_with_cache_scaled(
+        &scratch.q,
+        &scratch.k,
+        &scratch.v,
         layer_kv,
         pos,
         GqaHeadDims {
@@ -223,22 +363,245 @@ pub(crate) fn run_dense_attention_sublayer_scaled(
             head_dim: head_d_even,
         },
         attn_scale_override,
+        &mut scratch.attn_out,
     )?;
-    let proj_attn = project_linear_strict(weights, &[&o_gguf, &o_hf], &attn_out, hidden_dim)?;
-    for (h, &r) in hidden.iter_mut().zip(proj_attn.iter()) {
+    project_linear_into(
+        weights,
+        &[&o_gguf, &o_hf],
+        &scratch.attn_out,
+        &mut scratch.proj_attn,
+    )?;
+    for (h, &r) in hidden.iter_mut().zip(scratch.proj_attn.iter()) {
         *h += r * residual_scale;
     }
     Ok(())
 }
 
-pub(crate) fn run_dense_swiglu_ffn(
+/// Batched multi-token prefill attention sublayer using `matmul_quant_parallel` for `Q, K, V, O`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "batched GQA prefill executes Q/K/V/O GEMM and causal KV updates across M tokens"
+)]
+pub(crate) fn run_dense_attention_prefill_scaled(
+    cache: Option<&CachedModelState>,
+    spec: DenseAttnLayerSpec,
+    layer: usize,
+    start_pos: usize,
+    seq_len: usize,
+    hidden_dim: usize,
+    h_seq: &mut [f32],
+    layer_kv: &mut [f32],
+    weights: &dyn ModelWeights,
+    attn_scale_override: Option<f32>,
+    residual_scale: f32,
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
+    let end_pos = start_pos + seq_len;
+    let head_d_even = even_head_dim(spec.head_dim);
+    let n_q = spec.n_heads_q.max(1);
+    let n_kv = spec.n_heads_kv.max(1);
+    let q_dim = n_q * head_d_even;
+    let kv_dim = n_kv * head_d_even;
+    scratch.resize_batch(
+        seq_len,
+        hidden_dim,
+        q_dim,
+        kv_dim,
+        spec.ffn_dim.max(4),
+        head_d_even,
+    );
+
+    let attn_norm_gguf = format!("blk.{layer}.attn_norm.weight");
+    let attn_norm_hf = format!("model.layers.{layer}.input_layernorm.weight");
+    let attn_norm_w = cached_required_f32_with(
+        cache,
+        weights,
+        &[&attn_norm_gguf, &attn_norm_hf],
+        hidden_dim,
+    )?;
+    for t in 0..seq_len {
+        rmsnorm_standard(
+            &mut scratch.norm_hidden[t * hidden_dim..(t + 1) * hidden_dim],
+            &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+            &attn_norm_w,
+            spec.rms_eps,
+        )?;
+    }
+
+    let q_gguf = format!("blk.{layer}.attn_q.weight");
+    let q_hf = format!("model.layers.{layer}.self_attn.q_proj.weight");
+    let k_gguf = format!("blk.{layer}.attn_k.weight");
+    let k_hf = format!("model.layers.{layer}.self_attn.k_proj.weight");
+    let v_gguf = format!("blk.{layer}.attn_v.weight");
+    let v_hf = format!("model.layers.{layer}.self_attn.v_proj.weight");
+    let o_gguf = format!("blk.{layer}.attn_output.weight");
+    let o_hf = format!("model.layers.{layer}.self_attn.o_proj.weight");
+
+    matmul_linear_batch_strict(
+        weights,
+        &[&q_gguf, &q_hf],
+        &scratch.norm_hidden,
+        seq_len,
+        hidden_dim,
+        q_dim,
+        &mut scratch.q,
+    )?;
+    matmul_linear_batch_strict(
+        weights,
+        &[&k_gguf, &k_hf],
+        &scratch.norm_hidden,
+        seq_len,
+        hidden_dim,
+        kv_dim,
+        &mut scratch.k,
+    )?;
+    matmul_linear_batch_strict(
+        weights,
+        &[&v_gguf, &v_hf],
+        &scratch.norm_hidden,
+        seq_len,
+        hidden_dim,
+        kv_dim,
+        &mut scratch.v,
+    )?;
+
+    if spec.use_qkv_bias {
+        let qb_g = format!("blk.{layer}.attn_q.bias");
+        let qb_h = format!("model.layers.{layer}.self_attn.q_proj.bias");
+        let kb_g = format!("blk.{layer}.attn_k.bias");
+        let kb_h = format!("model.layers.{layer}.self_attn.k_proj.bias");
+        let vb_g = format!("blk.{layer}.attn_v.bias");
+        let vb_h = format!("model.layers.{layer}.self_attn.v_proj.bias");
+        add_optional_bias_batch(
+            cache,
+            &mut scratch.q,
+            seq_len,
+            q_dim,
+            weights,
+            &[&qb_g, &qb_h],
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut scratch.k,
+            seq_len,
+            kv_dim,
+            weights,
+            &[&kb_g, &kb_h],
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut scratch.v,
+            seq_len,
+            kv_dim,
+            weights,
+            &[&vb_g, &vb_h],
+        )?;
+    }
+
+    let qk_norm_weights = if spec.use_qk_norm {
+        let qn_g = format!("blk.{layer}.attn_q_norm.weight");
+        let qn_h = format!("model.layers.{layer}.self_attn.q_layernorm.weight");
+        let kn_g = format!("blk.{layer}.attn_k_norm.weight");
+        let kn_h = format!("model.layers.{layer}.self_attn.k_layernorm.weight");
+        Some((
+            cached_required_f32_with(cache, weights, &[&qn_g, &qn_h], head_d_even)?,
+            cached_required_f32_with(cache, weights, &[&kn_g, &kn_h], head_d_even)?,
+        ))
+    } else {
+        None
+    };
+
+    for t in 0..seq_len {
+        let pos = start_pos + t;
+        let q_tok = &mut scratch.q[t * q_dim..(t + 1) * q_dim];
+        let k_tok = &mut scratch.k[t * kv_dim..(t + 1) * kv_dim];
+        let v_tok = &scratch.v[t * kv_dim..(t + 1) * kv_dim];
+        if let Some((qn_w, kn_w)) = qk_norm_weights.as_ref() {
+            apply_per_head_standard_rmsnorm(
+                q_tok,
+                head_d_even,
+                qn_w,
+                spec.rms_eps,
+                &mut scratch.head_tmp,
+            )?;
+            apply_per_head_standard_rmsnorm(
+                k_tok,
+                head_d_even,
+                kn_w,
+                spec.rms_eps,
+                &mut scratch.head_tmp,
+            )?;
+        }
+        if spec.use_rope {
+            apply_rope_inplace_with_layout(
+                q_tok,
+                head_d_even,
+                head_d_even,
+                spec.rope_type,
+                pos,
+                end_pos,
+                spec.rope_theta,
+                None,
+            )?;
+            apply_rope_inplace_with_layout(
+                k_tok,
+                head_d_even,
+                head_d_even,
+                spec.rope_type,
+                pos,
+                end_pos,
+                spec.rope_theta,
+                None,
+            )?;
+        }
+        run_gqa_causal_with_cache_scaled(
+            q_tok,
+            k_tok,
+            v_tok,
+            layer_kv,
+            pos,
+            GqaHeadDims {
+                n_heads_q: n_q,
+                n_heads_kv: n_kv,
+                head_dim: head_d_even,
+            },
+            attn_scale_override,
+            &mut scratch.attn_out[t * q_dim..(t + 1) * q_dim],
+        )?;
+    }
+
+    matmul_linear_batch_strict(
+        weights,
+        &[&o_gguf, &o_hf],
+        &scratch.attn_out,
+        seq_len,
+        q_dim,
+        hidden_dim,
+        &mut scratch.proj_attn,
+    )?;
+    for (h, &r) in h_seq.iter_mut().zip(scratch.proj_attn.iter()) {
+        *h += r * residual_scale;
+    }
+    Ok(())
+}
+
+/// Evaluates a single-token dense `SwiGLU` FFN into `scratch.ffn_out`, sharing `QuantizedInput`
+/// across `gate` and `up` projections with zero heap allocations.
+pub(crate) fn run_dense_swiglu_ffn_into(
     layer: usize,
     hidden_dim: usize,
     ffn_dim: usize,
     norm_ffn_in: &[f32],
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
     let w_dim = ffn_dim.max(4);
+    scratch.gate.resize(w_dim, 0.0);
+    scratch.up.resize(w_dim, 0.0);
+    scratch.act.resize(w_dim, 0.0);
+    scratch.ffn_out.resize(hidden_dim, 0.0);
+
     let gate_g = format!("blk.{layer}.ffn_gate.weight");
     let gate_h = format!("model.layers.{layer}.mlp.gate_proj.weight");
     let gate_h2 = format!("model.layers.{layer}.feed_forward.w1.weight");
@@ -249,11 +612,92 @@ pub(crate) fn run_dense_swiglu_ffn(
     let down_h = format!("model.layers.{layer}.mlp.down_proj.weight");
     let down_h2 = format!("model.layers.{layer}.feed_forward.w2.weight");
 
-    let gate = project_linear_strict(weights, &[&gate_g, &gate_h, &gate_h2], norm_ffn_in, w_dim)?;
-    let up = project_linear_strict(weights, &[&up_g, &up_h, &up_h2], norm_ffn_in, w_dim)?;
-    let mut act = vec![0.0_f32; w_dim];
-    swiglu_f32(&mut act, &gate, &up)?;
-    project_linear_strict(weights, &[&down_g, &down_h, &down_h2], &act, hidden_dim)
+    scratch.prequant.reset();
+    project_linear_into_with_prequant(
+        weights,
+        &[&gate_g, &gate_h, &gate_h2],
+        norm_ffn_in,
+        &mut scratch.prequant,
+        &mut scratch.gate[..w_dim],
+    )?;
+    project_linear_into_with_prequant(
+        weights,
+        &[&up_g, &up_h, &up_h2],
+        norm_ffn_in,
+        &mut scratch.prequant,
+        &mut scratch.up[..w_dim],
+    )?;
+    swiglu_f32(
+        &mut scratch.act[..w_dim],
+        &scratch.gate[..w_dim],
+        &scratch.up[..w_dim],
+    )?;
+    project_linear_into(
+        weights,
+        &[&down_g, &down_h, &down_h2],
+        &scratch.act[..w_dim],
+        &mut scratch.ffn_out[..hidden_dim],
+    )
+}
+
+/// Batched multi-token dense `SwiGLU` FFN using `matmul_quant_parallel` for `gate`, `up`, `down`.
+pub(crate) fn run_dense_swiglu_ffn_prefill(
+    layer: usize,
+    seq_len: usize,
+    hidden_dim: usize,
+    ffn_dim: usize,
+    norm_ffn_seq: &[f32],
+    weights: &dyn ModelWeights,
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
+    let w_dim = ffn_dim.max(4);
+    scratch.gate.resize(seq_len * w_dim, 0.0);
+    scratch.up.resize(seq_len * w_dim, 0.0);
+    scratch.act.resize(seq_len * w_dim, 0.0);
+    scratch.ffn_out.resize(seq_len * hidden_dim, 0.0);
+
+    let gate_g = format!("blk.{layer}.ffn_gate.weight");
+    let gate_h = format!("model.layers.{layer}.mlp.gate_proj.weight");
+    let gate_h2 = format!("model.layers.{layer}.feed_forward.w1.weight");
+    let up_g = format!("blk.{layer}.ffn_up.weight");
+    let up_h = format!("model.layers.{layer}.mlp.up_proj.weight");
+    let up_h2 = format!("model.layers.{layer}.feed_forward.w3.weight");
+    let down_g = format!("blk.{layer}.ffn_down.weight");
+    let down_h = format!("model.layers.{layer}.mlp.down_proj.weight");
+    let down_h2 = format!("model.layers.{layer}.feed_forward.w2.weight");
+
+    matmul_linear_batch_strict(
+        weights,
+        &[&gate_g, &gate_h, &gate_h2],
+        norm_ffn_seq,
+        seq_len,
+        hidden_dim,
+        w_dim,
+        &mut scratch.gate[..seq_len * w_dim],
+    )?;
+    matmul_linear_batch_strict(
+        weights,
+        &[&up_g, &up_h, &up_h2],
+        norm_ffn_seq,
+        seq_len,
+        hidden_dim,
+        w_dim,
+        &mut scratch.up[..seq_len * w_dim],
+    )?;
+    swiglu_f32(
+        &mut scratch.act[..seq_len * w_dim],
+        &scratch.gate[..seq_len * w_dim],
+        &scratch.up[..seq_len * w_dim],
+    )?;
+    matmul_linear_batch_strict(
+        weights,
+        &[&down_g, &down_h, &down_h2],
+        &scratch.act[..seq_len * w_dim],
+        seq_len,
+        w_dim,
+        hidden_dim,
+        &mut scratch.ffn_out[..seq_len * hidden_dim],
+    )
 }
 
 /// Selects the top-`k` experts deterministically from `router_logits` with ascending index
@@ -401,13 +845,14 @@ fn select_experts_with_optional_bias(
     out
 }
 
-fn run_single_swiglu_expert(
+fn run_single_swiglu_expert_into(
     expert_gate: &jero_core::TensorView<'_>,
     expert_up: &jero_core::TensorView<'_>,
     expert_down: &jero_core::TensorView<'_>,
     norm_ffn_in: &[f32],
     expert_ffn_dim: usize,
-) -> Result<Vec<f32>, K3Error> {
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
     let hidden_dim = norm_ffn_in.len();
     let gate_elems = expert_gate.num_elements();
     let eff_ffn = if gate_elems > 0 && hidden_dim > 0 && gate_elems % hidden_dim == 0 {
@@ -420,20 +865,38 @@ fn run_single_swiglu_expert(
             ),
         ));
     };
-    let mut gate = vec![0.0_f32; eff_ffn];
-    let mut up = vec![0.0_f32; eff_ffn];
-    matvec_any(&mut gate, expert_gate, norm_ffn_in)?;
-    matvec_any(&mut up, expert_up, norm_ffn_in)?;
-    let mut act = vec![0.0_f32; eff_ffn];
-    swiglu_f32(&mut act, &gate, &up)?;
-    let mut out = vec![0.0_f32; hidden_dim];
-    matvec_any(&mut out, expert_down, &act)?;
-    Ok(out)
+    scratch.gate.resize(eff_ffn, 0.0);
+    scratch.up.resize(eff_ffn, 0.0);
+    scratch.act.resize(eff_ffn, 0.0);
+    scratch.expert_out.resize(hidden_dim, 0.0);
+
+    scratch
+        .prequant
+        .matvec(&mut scratch.gate[..eff_ffn], expert_gate, norm_ffn_in)?;
+    scratch
+        .prequant
+        .matvec(&mut scratch.up[..eff_ffn], expert_up, norm_ffn_in)?;
+    swiglu_f32(
+        &mut scratch.act[..eff_ffn],
+        &scratch.gate[..eff_ffn],
+        &scratch.up[..eff_ffn],
+    )?;
+    matvec_any(
+        &mut scratch.expert_out[..hidden_dim],
+        expert_down,
+        &scratch.act[..eff_ffn],
+    )
 }
 
 /// Strictly evaluates a sparse top-`k` `MoE` FFN layer, failing closed on missing router or
 /// selected expert weight tensors rather than falling back to dense stubs.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "MoE FFN dispatch accepts layer geometry, weights, cache, and reusable scratch"
+)]
 pub(crate) fn dispatch_moe_ffn_strict(
+    cache: Option<&CachedModelState>,
     out: &mut [f32],
     norm_ffn_in: &[f32],
     layer: usize,
@@ -441,6 +904,7 @@ pub(crate) fn dispatch_moe_ffn_strict(
     top_k: usize,
     expert_ffn_dim: usize,
     weights: &dyn ModelWeights,
+    scratch: &mut DenseScratch,
 ) -> Result<Vec<(usize, f32)>, K3Error> {
     let hidden_dim = norm_ffn_in.len();
     if out.len() != hidden_dim || hidden_dim == 0 {
@@ -483,14 +947,19 @@ pub(crate) fn dispatch_moe_ffn_strict(
         ));
     }
 
-    let mut router_logits = vec![0.0_f32; eff_experts];
-    matvec_any(&mut router_logits, &router_view, norm_ffn_in)?;
+    scratch.router_logits.resize(eff_experts, 0.0);
+    scratch.prequant.reset();
+    scratch.prequant.matvec(
+        &mut scratch.router_logits[..eff_experts],
+        &router_view,
+        norm_ffn_in,
+    )?;
 
     let bias_g = format!("blk.{layer}.exp_probs_b.bias");
     let bias_h = format!("model.layers.{layer}.feed_forward.expert_bias");
-    let bias_opt = read_optional_f32(weights, &[&bias_g, &bias_h], eff_experts)?;
+    let bias_opt = cached_optional_f32_with(cache, weights, &[&bias_g, &bias_h], eff_experts)?;
     let selected = select_experts_with_optional_bias(
-        &router_logits,
+        &scratch.router_logits[..eff_experts],
         bias_opt.as_deref(),
         top_k.min(eff_experts),
     );
@@ -531,9 +1000,15 @@ pub(crate) fn dispatch_moe_ffn_strict(
             expert_idx,
             eff_experts,
         )?;
-        let exp_out =
-            run_single_swiglu_expert(&g_view, &u_view, &d_view, norm_ffn_in, expert_ffn_dim)?;
-        for (dst, &src) in out.iter_mut().zip(exp_out.iter()) {
+        run_single_swiglu_expert_into(
+            &g_view,
+            &u_view,
+            &d_view,
+            norm_ffn_in,
+            expert_ffn_dim,
+            scratch,
+        )?;
+        for (dst, &src) in out.iter_mut().zip(scratch.expert_out[..hidden_dim].iter()) {
             *dst += gate_weight * src;
         }
     }
@@ -545,15 +1020,22 @@ pub(crate) fn router_present(weights: &dyn ModelWeights, layer: usize) -> bool {
     let r_g = format!("blk.{layer}.ffn_gate_inp.weight");
     let r_h1 = format!("model.layers.{layer}.block_sparse_moe.gate.weight");
     let r_h2 = format!("model.layers.{layer}.feed_forward.gate.weight");
-    has_any_tensor(weights, &[&r_g, &r_h1, &r_h2])
+    crate::weights::has_any_tensor(weights, &[&r_g, &r_h1, &r_h2])
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "final norm + LM head helper accepts optional LayerNorm bias, logit_scale divisor, cache, and norm scratch"
+)]
 pub(crate) fn finalize_scaled_logits(
+    cache: Option<&CachedModelState>,
     hidden: &[f32],
     rms_eps: f32,
     logit_scale: f32,
+    use_layernorm: bool,
     logits: &mut [f32],
     weights: &dyn ModelWeights,
+    normed_buf: &mut [f32],
 ) -> Result<(), K3Error> {
     if !logit_scale.is_finite() {
         return Err(K3Error::CapabilityMismatch {
@@ -562,73 +1044,30 @@ pub(crate) fn finalize_scaled_logits(
         });
     }
     let hidden_dim = hidden.len();
-    let norm_out_w = read_required_f32(weights, OUTPUT_NORM_CANDIDATES, hidden_dim)?;
-    let mut normed_final = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut normed_final, hidden, &norm_out_w, rms_eps)?;
-    project_lm_head_strict(weights, &normed_final, logits)?;
+    let norm_out_w = cached_required_f32_with(cache, weights, OUTPUT_NORM_CANDIDATES, hidden_dim)?;
+    let norm_out_b = if use_layernorm {
+        cached_optional_f32_with(cache, weights, OUTPUT_NORM_BIAS_CANDIDATES, hidden_dim)?
+    } else {
+        None
+    };
+    if use_layernorm {
+        layernorm_optional_bias(
+            &mut normed_buf[..hidden_dim],
+            hidden,
+            Some(&norm_out_w),
+            norm_out_b.as_deref(),
+            rms_eps,
+        )?;
+    } else {
+        rmsnorm_standard(&mut normed_buf[..hidden_dim], hidden, &norm_out_w, rms_eps)?;
+    }
+    project_lm_head_strict(weights, &normed_buf[..hidden_dim], logits)?;
     if logit_scale > 0.0 && (logit_scale - 1.0).abs() > f32::EPSILON {
         let inv_scale = 1.0_f32 / logit_scale;
         for val in logits.iter_mut() {
             *val *= inv_scale;
         }
     }
-    Ok(())
-}
-
-pub(crate) fn run_prefill_with<F>(
-    ctx: &mut ExecutionContext<'_>,
-    architecture: &str,
-    mut step_fn: F,
-) -> Result<(), K3Error>
-where
-    F: FnMut(u32, usize, usize, &mut [f32], &mut [f32]) -> Result<(), K3Error>,
-{
-    let prompt = ctx
-        .jump_forward_tokens()
-        .unwrap_or_else(|| ctx.prompt_tokens())
-        .to_vec();
-    if prompt.is_empty() {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: architecture.to_owned(),
-            reason: "prefill prompt_tokens cannot be empty".to_owned(),
-        });
-    }
-    let seq_len = prompt.len();
-    let start_pos = ctx.position();
-    let end_pos = start_pos
-        .checked_add(seq_len)
-        .ok_or(K3Error::ContextLengthExceeded {
-            requested_tokens: usize::MAX,
-            max_context_tokens: ctx.n_ctx(),
-        })?;
-    if end_pos > ctx.n_ctx() {
-        return Err(K3Error::ContextLengthExceeded {
-            requested_tokens: end_pos,
-            max_context_tokens: ctx.n_ctx(),
-        });
-    }
-
-    let logits_len = ctx.logits().len();
-    let compute_logits = ctx.compute_logits();
-    for (offset, &tok) in prompt.iter().enumerate() {
-        let need_logits = compute_logits && offset + 1 == seq_len;
-        let mut step_logits = if need_logits {
-            vec![0.0_f32; logits_len]
-        } else {
-            Vec::new()
-        };
-        step_fn(
-            tok,
-            start_pos + offset,
-            end_pos,
-            ctx.kv_cache_mut(),
-            &mut step_logits,
-        )?;
-        if need_logits {
-            ctx.logits_mut().copy_from_slice(&step_logits);
-        }
-    }
-    let _ = ctx.advance_position(seq_len)?;
     Ok(())
 }
 
