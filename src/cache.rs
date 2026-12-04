@@ -28,6 +28,7 @@ const ANCHOR_PROBE_NAMES: &[&str] = &[
     "blk.0.ssm_in.weight",
     "blk.0.attn_q.weight",
     "blk.0.shortconv.conv.weight",
+    "blk.0.time_mix_receptance.weight",
     "blk.0.time_mix_r.weight",
     "blk.0.time_mix_lerp_fused.weight",
 ];

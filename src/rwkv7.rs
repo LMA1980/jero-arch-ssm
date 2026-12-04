@@ -21,9 +21,12 @@ const RWKV7_DECAY_SCALE: f32 = -0.606_530_66;
 const RWKV7_GROUP_NORM_EPS: f32 = 64e-5;
 const AUTHORITATIVE_PROBE_NAMES: &[&str] = &[
     "blk.0.time_mix_lerp_fused.weight",
+    "blk.0.time_mix_receptance.weight",
     "blk.0.time_mix_w0",
+    "blk.0.time_mix_w0.weight",
     "blk.0.time_mix_w1.weight",
     "blk.0.time_mix_k_k",
+    "blk.0.time_mix_k_k.weight",
     "blk.0.time_mix_ln.weight",
     "rwkv.blocks.0.att.w0",
     "rwkv.blocks.0.att.k_k",
@@ -471,10 +474,12 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
+                &format!("blk.{layer}.time_mix_receptance.weight"),
                 &format!("blk.{layer}.time_mix_r.weight"),
                 &format!("rwkv.blocks.{layer}.att.receptance.weight"),
             ],
             &[
+                &format!("blk.{layer}.time_mix_receptance.bias"),
                 &format!("blk.{layer}.time_mix_r.bias"),
                 &format!("rwkv.blocks.{layer}.att.receptance.bias"),
             ],
@@ -485,10 +490,12 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
+                &format!("blk.{layer}.time_mix_key.weight"),
                 &format!("blk.{layer}.time_mix_k.weight"),
                 &format!("rwkv.blocks.{layer}.att.key.weight"),
             ],
             &[
+                &format!("blk.{layer}.time_mix_key.bias"),
                 &format!("blk.{layer}.time_mix_k.bias"),
                 &format!("rwkv.blocks.{layer}.att.key.bias"),
             ],
@@ -499,10 +506,12 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
+                &format!("blk.{layer}.time_mix_value.weight"),
                 &format!("blk.{layer}.time_mix_v.weight"),
                 &format!("rwkv.blocks.{layer}.att.value.weight"),
             ],
             &[
+                &format!("blk.{layer}.time_mix_value.bias"),
                 &format!("blk.{layer}.time_mix_v.bias"),
                 &format!("rwkv.blocks.{layer}.att.value.bias"),
             ],
@@ -941,41 +950,48 @@ impl Rwkv7Recipe {
         let shifted = &scratch.shifted[..hidden_dim];
         let mut projections = [
             (
+                "time_mix_receptance.weight",
                 "time_mix_r.weight",
                 "att.receptance.weight",
                 &mut scratch.r_vec[..vec_dim],
             ),
             (
                 "time_mix_w.weight",
+                "time_mix_w.weight",
                 "att.w.weight",
                 &mut scratch.w_decay[..vec_dim],
             ),
             (
+                "time_mix_key.weight",
                 "time_mix_k.weight",
                 "att.key.weight",
                 &mut scratch.k_vec[..vec_dim],
             ),
             (
+                "time_mix_value.weight",
                 "time_mix_v.weight",
                 "att.value.weight",
                 &mut scratch.v_vec[..vec_dim],
             ),
             (
                 "time_mix_a.weight",
+                "time_mix_a.weight",
                 "att.a.weight",
                 &mut scratch.a_vec[..vec_dim],
             ),
             (
                 "time_mix_g.weight",
+                "time_mix_g.weight",
                 "att.gate.weight",
                 &mut scratch.b_vec[..vec_dim],
             ),
         ];
-        for (gguf_tail, hf_tail, dst) in &mut projections {
+        for (gguf_long, gguf_short, hf_tail, dst) in &mut projections {
             project_linear_into_with_prequant(
                 weights,
                 &[
-                    &format!("blk.{layer}.{gguf_tail}"),
+                    &format!("blk.{layer}.{gguf_long}"),
+                    &format!("blk.{layer}.{gguf_short}"),
                     &format!("rwkv.blocks.{layer}.{hf_tail}"),
                 ],
                 shifted,
