@@ -1969,3 +1969,220 @@ fn stage2_arc_cache_hits_and_prequantized_q8_gemv_gemm_parity() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds canonical GGUF RWKV-7 checkpoint with full word tensor names and checks GgufFile parse + parity"
+)]
+fn bug35_rwkv7_canonical_gguf_time_mix_receptance_key_value_aliases() {
+    const HIDDEN: usize = 4;
+    let ffn = 8_usize;
+    let n_heads = 2_usize;
+    let head_size = 2_usize;
+    let vocab = 8_usize;
+    let rank = 2_usize;
+
+    let mut w = DeterministicWeights::new();
+    w.fill_pattern("token_embd.weight", &[vocab, HIDDEN], 0.15, 0.02);
+    w.fill_ones("token_embd_norm.weight", HIDDEN);
+    w.insert_f32("token_embd_norm.bias", &[HIDDEN], &[0.01; HIDDEN]);
+    w.fill_ones("output_norm.weight", HIDDEN);
+    w.insert_f32("output_norm.bias", &[HIDDEN], &[0.02; HIDDEN]);
+    w.fill_pattern("output.weight", &[vocab, HIDDEN], 0.1, 0.015);
+
+    for layer in 0..2 {
+        let sc = 0.02 * f32::from(u8::try_from(layer + 1).unwrap_or(1));
+        w.fill_ones(&format!("blk.{layer}.attn_norm.weight"), HIDDEN);
+        w.insert_f32(
+            &format!("blk.{layer}.attn_norm.bias"),
+            &[HIDDEN],
+            &[0.01; HIDDEN],
+        );
+        w.fill_ones(&format!("blk.{layer}.attn_norm_2.weight"), HIDDEN);
+        w.insert_f32(
+            &format!("blk.{layer}.attn_norm_2.bias"),
+            &[HIDDEN],
+            &[-0.01; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_lerp_fused.weight"),
+            &[HIDDEN, 1, 1, 6],
+            0.2,
+            0.03,
+        );
+        for name in [
+            "time_mix_receptance",
+            "time_mix_key",
+            "time_mix_value",
+            "time_mix_output",
+        ] {
+            w.fill_pattern(
+                &format!("blk.{layer}.{name}.weight"),
+                &[HIDDEN, HIDDEN],
+                0.05,
+                sc,
+            );
+        }
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_w0.weight"),
+            &[HIDDEN],
+            &[-0.2; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_w1.weight"),
+            &[HIDDEN, rank],
+            0.05,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_w2.weight"),
+            &[rank, HIDDEN],
+            0.04,
+            sc,
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_a0.weight"),
+            &[HIDDEN],
+            &[0.1; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_a1.weight"),
+            &[HIDDEN, rank],
+            0.03,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_a2.weight"),
+            &[rank, HIDDEN],
+            0.04,
+            sc,
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_v0.weight"),
+            &[HIDDEN],
+            &[0.15; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_v1.weight"),
+            &[HIDDEN, rank],
+            0.03,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_v2.weight"),
+            &[rank, HIDDEN],
+            0.02,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_g1.weight"),
+            &[HIDDEN, rank],
+            0.04,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_g2.weight"),
+            &[rank, HIDDEN],
+            0.05,
+            sc,
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_k_k.weight"),
+            &[HIDDEN],
+            &[0.5; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_k_a.weight"),
+            &[HIDDEN],
+            &[0.25; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_r_k.weight"),
+            &[head_size, n_heads],
+            &[0.15; HIDDEN],
+        );
+        w.fill_ones(&format!("blk.{layer}.time_mix_ln.weight"), HIDDEN);
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_ln.bias"),
+            &[HIDDEN],
+            &[0.02; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.channel_mix_lerp_k.weight"),
+            &[HIDDEN],
+            &[0.4; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.channel_mix_key.weight"),
+            &[HIDDEN, ffn],
+            0.04,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.channel_mix_value.weight"),
+            &[ffn, HIDDEN],
+            0.03,
+            sc,
+        );
+    }
+
+    let gguf_bytes = w.to_populated_gguf_bytes("rwkv7", &[]);
+    let gguf = GgufFile::parse(&gguf_bytes).expect("parse canonical rwkv7 gguf");
+
+    let mut recipe = Rwkv7Recipe::new();
+    recipe.num_layers = 2;
+    recipe.hidden_dim = HIDDEN;
+    recipe.ffn_dim = ffn;
+    recipe.n_heads = n_heads;
+    recipe.head_size = head_size;
+    recipe.vocab_size = vocab;
+
+    let slot_floats = 2 * HIDDEN + n_heads * head_size * head_size;
+    let arena_len = RECURRENT_HEADER_FLOATS + 2 * 2 * slot_floats;
+
+    let mut kv_batched = vec![0.0_f32; arena_len];
+    let mut logits_batched = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 5], 64, &mut logits_batched, &mut kv_batched)
+                .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf).unwrap();
+        assert_eq!(ctx.position(), 3);
+    }
+    assert!(logits_batched.iter().all(|v| v.is_finite()));
+    assert!(logits_batched.iter().any(|&v| v.abs() > 1e-6));
+
+    let mut kv_seq = vec![0.0_f32; arena_len];
+    let mut logits_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [1_u32, 3, 5].iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &prompt_tok,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_seq);
+
+    let mut logits_dec = vec![0.0_f32; vocab];
+    {
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &[2_u32],
+            64,
+            3,
+            true,
+            &mut logits_dec,
+            &mut kv_seq,
+        )
+        .unwrap();
+        ctx.prepare_decode(2).unwrap();
+        recipe.decode_step(&mut ctx, &gguf).unwrap();
+    }
+    assert!(logits_dec.iter().all(|v| v.is_finite()));
+}
