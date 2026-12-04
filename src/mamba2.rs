@@ -1,16 +1,22 @@
-//! `Mamba` and `Mamba-2` selective state-space recipes and shared single-step SSM layer logic.
+//! `Mamba-1` and `Mamba-2` selective state-space recipes, cached layer params, and batched prefill.
+
+use std::sync::Arc;
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
 use jero_kernels_rvv::{
     mamba2_conv1d_silu_chunk_f32, mamba2_conv1d_silu_step, mamba2_ssd_chunk_scan_f32,
-    mamba2_ssd_intra_chunk_ime_i8, mamba2_ssd_state_step_f32,
+    mamba2_ssd_intra_chunk_ime_i8, mamba2_ssd_state_step_f32, silu_scalar_f32, softplus_f32,
 };
 
 use crate::arena::PingPongRecurrentArena;
+use crate::cache::{
+    CachedModelState, cached_is_mamba1_with, cached_mamba_a_neg_with, cached_optional_f32_with,
+    cached_required_f32_with, model_cache_for,
+};
 use crate::dense::{finalize_scaled_logits, rmsnorm_standard, run_decode_with};
 use crate::weights::{
-    embed_token_strict, is_supported_quant, project_linear_strict, read_optional_f32,
-    read_required_f32,
+    embed_token_into, has_any_tensor, is_supported_quant, matmul_linear_batch_strict,
+    project_linear_into, resolve_required_tensor, tensor_bounds_err,
 };
 
 #[inline]
@@ -33,67 +39,215 @@ pub(crate) fn resolve_divisible_ssm_geometry(
 }
 
 pub(crate) struct Mamba2LayerParams {
-    pub(crate) conv_weight: Vec<f32>,
-    pub(crate) conv_bias: Option<Vec<f32>>,
-    pub(crate) dt_bias: Option<Vec<f32>>,
-    pub(crate) a_log_or_neg: Vec<f32>,
-    pub(crate) d_skip: Vec<f32>,
+    pub(crate) conv_channels: usize,
+    pub(crate) conv_is_xbc: bool,
+    pub(crate) conv_weight: Arc<[f32]>,
+    pub(crate) conv_bias: Option<Arc<[f32]>>,
+    pub(crate) dt_bias: Option<Arc<[f32]>>,
+    pub(crate) a_neg: Arc<[f32]>,
+    pub(crate) d_skip: Arc<[f32]>,
+    pub(crate) ssm_norm: Option<Arc<[f32]>>,
 }
 
-pub(crate) fn load_mamba2_layer_params(
+pub(crate) fn read_ssm_input_norm(
+    cache: Option<&CachedModelState>,
+    weights: &dyn ModelWeights,
+    layer: usize,
+    hidden_dim: usize,
+) -> Result<Arc<[f32]>, K3Error> {
+    let n_attn = format!("blk.{layer}.attn_norm.weight");
+    let n_op = format!("blk.{layer}.operator_norm.weight");
+    let n_ssm = format!("blk.{layer}.ssm_norm.weight");
+    let n_b = format!("backbone.layers.{layer}.norm.weight");
+    let n_hf = format!("model.layers.{layer}.input_layernorm.weight");
+    cached_required_f32_with(
+        cache,
+        weights,
+        &[&n_attn, &n_op, &n_ssm, &n_b, &n_hf],
+        hidden_dim,
+    )
+}
+
+pub(crate) fn probe_ssm_conv_channels(
     weights: &dyn ModelWeights,
     layer: usize,
     d_inner: usize,
     d_conv: usize,
+    n_groups: usize,
+    d_state: usize,
+) -> Result<(usize, bool), K3Error> {
+    let cw_g = format!("blk.{layer}.ssm_conv1d.weight");
+    let cw_b = format!("backbone.layers.{layer}.mixer.conv1d.weight");
+    let cw_h = format!("model.layers.{layer}.mamba.conv1d.weight");
+    let view = resolve_required_tensor(weights, &[&cw_g, &cw_b, &cw_h])?;
+    let elems = view.num_elements();
+    let xbc_channels = d_inner + 2 * n_groups * d_state;
+    if elems == xbc_channels * d_conv {
+        Ok((xbc_channels, true))
+    } else if elems == d_inner * d_conv {
+        Ok((d_inner, false))
+    } else {
+        Err(tensor_bounds_err(
+            &view,
+            format!(
+                "ssm_conv1d elements {elems} match neither d_inner*d_conv ({}) nor xBC*d_conv ({})",
+                d_inner * d_conv,
+                xbc_channels * d_conv
+            ),
+        ))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loads and caches Mamba-2 layer conv, dt, A, D, and optional gated RMSNorm weights"
+)]
+pub(crate) fn load_mamba2_layer_params(
+    cache: Option<&CachedModelState>,
+    weights: &dyn ModelWeights,
+    layer: usize,
+    d_inner: usize,
+    d_conv: usize,
+    d_state: usize,
     n_heads: usize,
+    n_groups: usize,
 ) -> Result<Mamba2LayerParams, K3Error> {
+    let (conv_channels, conv_is_xbc) =
+        probe_ssm_conv_channels(weights, layer, d_inner, d_conv, n_groups, d_state)?;
+
     let conv_weight_gguf = format!("blk.{layer}.ssm_conv1d.weight");
     let conv_weight_bb = format!("backbone.layers.{layer}.mixer.conv1d.weight");
     let conv_weight_hf = format!("model.layers.{layer}.mamba.conv1d.weight");
-    let conv_weight = read_required_f32(
+    let conv_weight = cached_required_f32_with(
+        cache,
         weights,
         &[&conv_weight_gguf, &conv_weight_bb, &conv_weight_hf],
-        d_inner * d_conv,
+        conv_channels * d_conv,
     )?;
 
     let conv_bias_gguf = format!("blk.{layer}.ssm_conv1d.bias");
     let conv_bias_bb = format!("backbone.layers.{layer}.mixer.conv1d.bias");
     let conv_bias_hf = format!("model.layers.{layer}.mamba.conv1d.bias");
-    let conv_bias = read_optional_f32(
+    let conv_bias = cached_optional_f32_with(
+        cache,
         weights,
         &[&conv_bias_gguf, &conv_bias_bb, &conv_bias_hf],
-        d_inner,
+        conv_channels,
     )?;
 
     let dt_bias_gguf = format!("blk.{layer}.ssm_dt.bias");
     let dt_bias_bb = format!("backbone.layers.{layer}.mixer.dt_bias");
     let dt_bias_hf = format!("model.layers.{layer}.mamba.dt_bias");
-    let dt_bias = read_optional_f32(weights, &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf], n_heads)?;
+    let dt_bias = cached_optional_f32_with(
+        cache,
+        weights,
+        &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf],
+        n_heads,
+    )?;
 
     let a_log_gguf = format!("blk.{layer}.ssm_a");
     let a_log_bb = format!("backbone.layers.{layer}.mixer.A_log");
     let a_log_hf = format!("model.layers.{layer}.mamba.A_log");
-    let a_log_or_neg = read_required_f32(weights, &[&a_log_gguf, &a_log_bb, &a_log_hf], n_heads)?;
+    let a_neg = cached_mamba_a_neg_with(
+        cache,
+        weights,
+        &[&a_log_gguf, &a_log_bb, &a_log_hf],
+        n_heads,
+    )?;
 
     let skip_d_gguf = format!("blk.{layer}.ssm_d");
     let skip_d_bb = format!("backbone.layers.{layer}.mixer.D");
     let skip_d_hf = format!("model.layers.{layer}.mamba.D");
-    let d_skip = read_required_f32(weights, &[&skip_d_gguf, &skip_d_bb, &skip_d_hf], n_heads)?;
+    let d_skip = cached_required_f32_with(
+        cache,
+        weights,
+        &[&skip_d_gguf, &skip_d_bb, &skip_d_hf],
+        n_heads,
+    )?;
+
+    let n_attn = format!("blk.{layer}.attn_norm.weight");
+    let n_op = format!("blk.{layer}.operator_norm.weight");
+    let n_b = format!("backbone.layers.{layer}.norm.weight");
+    let n_hf = format!("model.layers.{layer}.input_layernorm.weight");
+    let has_separate_in_norm = has_any_tensor(weights, &[&n_attn, &n_op, &n_b, &n_hf]);
+    let ssm_norm = if has_separate_in_norm {
+        let sn_g = format!("blk.{layer}.ssm_norm.weight");
+        let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
+        let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
+        cached_optional_f32_with(cache, weights, &[&sn_g, &sn_b, &sn_h], d_inner)?
+    } else {
+        let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
+        let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
+        cached_optional_f32_with(cache, weights, &[&sn_b, &sn_h], d_inner)?
+    };
 
     Ok(Mamba2LayerParams {
+        conv_channels,
+        conv_is_xbc,
         conv_weight,
         conv_bias,
         dt_bias,
-        a_log_or_neg,
+        a_neg,
         d_skip,
+        ssm_norm,
     })
 }
 
+pub(crate) fn apply_grouped_ssm_norm(
+    y: &mut [f32],
+    weight: &[f32],
+    n_groups: usize,
+    rms_eps: f32,
+    tmp: &mut [f32],
+) -> Result<(), K3Error> {
+    let d_inner = y.len();
+    let groups = n_groups.max(1);
+    let group_dim = d_inner / groups;
+    if d_inner == 0 || weight.len() != d_inner || d_inner % groups != 0 || tmp.len() < group_dim {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "ssm_norm.weight".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(y),
+            buffer_len: size_of_val(weight),
+            reason: format!(
+                "invalid Mamba-2 ssm_norm geometry: d_inner={d_inner}, weight={}, groups={groups}",
+                weight.len()
+            ),
+        });
+    }
+    let scratch = &mut tmp[..group_dim];
+    for g in 0..groups {
+        let off = g * group_dim;
+        let slice = &mut y[off..off + group_dim];
+        rmsnorm_standard(scratch, slice, &weight[off..off + group_dim], rms_eps)?;
+        slice.copy_from_slice(scratch);
+    }
+    Ok(())
+}
+
+/// Reusable scratch buffers for Mamba-1 and Mamba-2 single-token and batched execution.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MambaScratch {
+    pub(crate) in_proj: Vec<f32>,
+    pub(crate) z_seq: Vec<f32>,
+    pub(crate) xbc_seq: Vec<f32>,
+    pub(crate) dt_seq: Vec<f32>,
+    pub(crate) x_proj_seq: Vec<f32>,
+    pub(crate) conv_out: Vec<f32>,
+    pub(crate) ssm_y: Vec<f32>,
+    pub(crate) out_proj: Vec<f32>,
+    pub(crate) ime_scores: Vec<f32>,
+    pub(crate) norm_tmp: Vec<f32>,
+    pub(crate) slot_buf: Vec<f32>,
+}
+
+/// Runs one Mamba-2 SSD layer step (`z, x, B, C, dt`, optional `xBC` conv1d, optional gated `ssm_norm`).
 #[expect(
     clippy::too_many_arguments,
     reason = "shared Mamba2 single-step SSM update reads/writes ping-pong recurrent slices"
 )]
 pub(crate) fn run_mamba2_layer_step(
+    cache: Option<&CachedModelState>,
     layer: usize,
     x_norm: &[f32],
     hidden: &mut [f32],
@@ -105,45 +259,70 @@ pub(crate) fn run_mamba2_layer_step(
     n_heads: usize,
     head_dim: usize,
     n_groups: usize,
+    rms_eps: f32,
     weights: &dyn ModelWeights,
+    scratch: &mut MambaScratch,
 ) -> Result<(), K3Error> {
     let hidden_dim = hidden.len();
-    let proj_dim = 2 * d_inner + 2 * n_groups * d_state + n_heads;
+    let bc_dim = n_groups * d_state;
+    let proj_dim = 2 * d_inner + 2 * bc_dim + n_heads;
+    scratch.in_proj.resize(proj_dim, 0.0);
+
     let in_g = format!("blk.{layer}.ssm_in.weight");
     let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
     let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
-    let in_proj = project_linear_strict(weights, &[&in_g, &in_b, &in_m], x_norm, proj_dim)?;
+    project_linear_into(
+        weights,
+        &[&in_g, &in_b, &in_m],
+        x_norm,
+        &mut scratch.in_proj[..proj_dim],
+    )?;
 
-    let z_gate = &in_proj[0..d_inner];
-    let x_in = &in_proj[d_inner..2 * d_inner];
+    let params = load_mamba2_layer_params(
+        cache, weights, layer, d_inner, d_conv, d_state, n_heads, n_groups,
+    )?;
+
+    let z_gate = &scratch.in_proj[0..d_inner];
+    let xbc_in = &scratch.in_proj[d_inner..d_inner + params.conv_channels];
     let b_off = 2 * d_inner;
-    let c_off = b_off + n_groups * d_state;
-    let dt_off = c_off + n_groups * d_state;
-    let b_vec = &in_proj[b_off..c_off];
-    let c_vec = &in_proj[c_off..dt_off];
-    let dt_raw = &in_proj[dt_off..dt_off + n_heads];
+    let c_off = b_off + bc_dim;
+    let dt_off = c_off + bc_dim;
+    let dt_raw = &scratch.in_proj[dt_off..dt_off + n_heads];
 
-    let params = load_mamba2_layer_params(weights, layer, d_inner, d_conv, n_heads)?;
-
-    let mut conv_out = vec![0.0_f32; d_inner];
+    scratch.conv_out.resize(params.conv_channels, 0.0);
+    let conv_state_len = params.conv_channels * (d_conv - 1);
     mamba2_conv1d_silu_step(
-        conv_state,
-        x_in,
+        &mut conv_state[..conv_state_len],
+        xbc_in,
         &params.conv_weight,
         params.conv_bias.as_deref(),
-        &mut conv_out,
-        d_inner,
+        &mut scratch.conv_out[..params.conv_channels],
+        params.conv_channels,
         d_conv,
     )?;
 
-    let mut ssm_y = vec![0.0_f32; d_inner];
+    let (x_ssm, b_vec, c_vec) = if params.conv_is_xbc {
+        (
+            &scratch.conv_out[..d_inner],
+            &scratch.conv_out[d_inner..d_inner + bc_dim],
+            &scratch.conv_out[d_inner + bc_dim..d_inner + 2 * bc_dim],
+        )
+    } else {
+        (
+            &scratch.conv_out[..d_inner],
+            &scratch.in_proj[b_off..c_off],
+            &scratch.in_proj[c_off..dt_off],
+        )
+    };
+
+    scratch.ssm_y.resize(d_inner, 0.0);
     mamba2_ssd_state_step_f32(
         ssm_state,
-        &mut ssm_y,
-        &conv_out,
+        &mut scratch.ssm_y[..d_inner],
+        x_ssm,
         dt_raw,
         params.dt_bias.as_deref(),
-        &params.a_log_or_neg,
+        &params.a_neg,
         b_vec,
         c_vec,
         Some(&params.d_skip),
@@ -154,21 +333,244 @@ pub(crate) fn run_mamba2_layer_step(
         n_groups,
     )?;
 
+    if let Some(norm_w) = params.ssm_norm.as_deref() {
+        scratch.norm_tmp.resize(d_inner / n_groups.max(1), 0.0);
+        apply_grouped_ssm_norm(
+            &mut scratch.ssm_y[..d_inner],
+            norm_w,
+            n_groups,
+            rms_eps,
+            &mut scratch.norm_tmp,
+        )?;
+    }
+
+    scratch.out_proj.resize(hidden_dim, 0.0);
     let out_g = format!("blk.{layer}.ssm_out.weight");
     let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
     let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
-    let out = project_linear_strict(weights, &[&out_g, &out_b, &out_m], &ssm_y, hidden_dim)?;
-    for (h, &o) in hidden.iter_mut().zip(out.iter()) {
+    project_linear_into(
+        weights,
+        &[&out_g, &out_b, &out_m],
+        &scratch.ssm_y[..d_inner],
+        &mut scratch.out_proj[..hidden_dim],
+    )?;
+    for (h, &o) in hidden.iter_mut().zip(scratch.out_proj[..hidden_dim].iter()) {
         *h += o;
     }
     Ok(())
 }
 
-/// Execution recipe for pure Selective State-Space (`Mamba` and `Mamba-2`) checkpoints.
+/// Runs one Mamba-1 layer step (`in_proj` `[x, z]`, `conv1d`, `ssm_x` -> `[dt_low, B, C]`, `ssm_dt`,
+/// `[d_inner, d_state]` diagonal scan, `ssm_out`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mamba-1 selective scan updates conv_state and diagonal [d_inner, d_state] ssm_state"
+)]
+fn mamba1_state_step_f32(
+    ssm_state: &mut [f32],
+    out: &mut [f32],
+    x_conv: &[f32],
+    dt_raw: &[f32],
+    dt_bias: Option<&[f32]>,
+    a_neg: &[f32],
+    b_vec: &[f32],
+    c_vec: &[f32],
+    d_skip: &[f32],
+    z_gate: &[f32],
+    d_inner: usize,
+    d_state: usize,
+) {
+    for p in 0..d_inner {
+        let dt_arg = dt_raw[p] + dt_bias.map_or(0.0_f32, |b| b[p]);
+        let dt = softplus_f32(dt_arg);
+        let x_val = x_conv[p];
+        let s_row = &mut ssm_state[p * d_state..(p + 1) * d_state];
+        let a_row = &a_neg[p * d_state..(p + 1) * d_state];
+        let mut y = d_skip[p] * x_val;
+        for n in 0..d_state {
+            let decay = (dt * a_row[n]).exp();
+            let s_new = s_row[n] * decay + (dt * x_val) * b_vec[n];
+            s_row[n] = s_new;
+            y += s_new * c_vec[n];
+        }
+        out[p] = y * silu_scalar_f32(z_gate[p]);
+    }
+}
+
+fn resolve_mamba1_dt_rank(
+    weights: &dyn ModelWeights,
+    layer: usize,
+    d_inner: usize,
+    d_state: usize,
+) -> Result<usize, K3Error> {
+    let x_g = format!("blk.{layer}.ssm_x.weight");
+    let x_b = format!("backbone.layers.{layer}.mixer.x_proj.weight");
+    let x_m = format!("model.layers.{layer}.mamba.x_proj.weight");
+    let view = resolve_required_tensor(weights, &[&x_g, &x_b, &x_m])?;
+    let elems = view.num_elements();
+    if d_inner == 0 || elems % d_inner != 0 {
+        return Err(tensor_bounds_err(
+            &view,
+            format!("Mamba-1 ssm_x elements {elems} not divisible by d_inner {d_inner}"),
+        ));
+    }
+    let out_cols = elems / d_inner;
+    let bc_cols = 2 * d_state;
+    if out_cols <= bc_cols {
+        return Err(tensor_bounds_err(
+            &view,
+            format!("Mamba-1 ssm_x projection width {out_cols} <= 2*d_state ({bc_cols})"),
+        ));
+    }
+    Ok(out_cols - bc_cols)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Mamba-1 single-token step executes in_proj, conv1d, ssm_x, ssm_dt, scan, and out_proj"
+)]
+fn run_mamba1_layer_step(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    x_norm: &[f32],
+    hidden: &mut [f32],
+    conv_state: &mut [f32],
+    ssm_state: &mut [f32],
+    d_inner: usize,
+    d_conv: usize,
+    d_state: usize,
+    weights: &dyn ModelWeights,
+    scratch: &mut MambaScratch,
+) -> Result<(), K3Error> {
+    let hidden_dim = hidden.len();
+    scratch.in_proj.resize(2 * d_inner, 0.0);
+    let in_g = format!("blk.{layer}.ssm_in.weight");
+    let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
+    let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
+    project_linear_into(
+        weights,
+        &[&in_g, &in_b, &in_m],
+        x_norm,
+        &mut scratch.in_proj[..2 * d_inner],
+    )?;
+    let (x_in, z_gate) = scratch.in_proj[..2 * d_inner].split_at(d_inner);
+
+    let cw_g = format!("blk.{layer}.ssm_conv1d.weight");
+    let cw_b = format!("backbone.layers.{layer}.mixer.conv1d.weight");
+    let cw_m = format!("model.layers.{layer}.mamba.conv1d.weight");
+    let conv_w =
+        cached_required_f32_with(cache, weights, &[&cw_g, &cw_b, &cw_m], d_inner * d_conv)?;
+    let conv_bias_gguf = format!("blk.{layer}.ssm_conv1d.bias");
+    let conv_bias_bb = format!("backbone.layers.{layer}.mixer.conv1d.bias");
+    let conv_bias_hf = format!("model.layers.{layer}.mamba.conv1d.bias");
+    let conv_b = cached_optional_f32_with(
+        cache,
+        weights,
+        &[&conv_bias_gguf, &conv_bias_bb, &conv_bias_hf],
+        d_inner,
+    )?;
+
+    scratch.conv_out.resize(d_inner, 0.0);
+    mamba2_conv1d_silu_step(
+        conv_state,
+        x_in,
+        &conv_w,
+        conv_b.as_deref(),
+        &mut scratch.conv_out[..d_inner],
+        d_inner,
+        d_conv,
+    )?;
+
+    let dt_rank = resolve_mamba1_dt_rank(weights, layer, d_inner, d_state)?;
+    let x_proj_dim = dt_rank + 2 * d_state;
+    scratch.x_proj_seq.resize(x_proj_dim, 0.0);
+    let x_g = format!("blk.{layer}.ssm_x.weight");
+    let x_b = format!("backbone.layers.{layer}.mixer.x_proj.weight");
+    let x_m = format!("model.layers.{layer}.mamba.x_proj.weight");
+    project_linear_into(
+        weights,
+        &[&x_g, &x_b, &x_m],
+        &scratch.conv_out[..d_inner],
+        &mut scratch.x_proj_seq[..x_proj_dim],
+    )?;
+    let dt_low = &scratch.x_proj_seq[0..dt_rank];
+    let b_vec = &scratch.x_proj_seq[dt_rank..dt_rank + d_state];
+    let c_vec = &scratch.x_proj_seq[dt_rank + d_state..x_proj_dim];
+
+    scratch.dt_seq.resize(d_inner, 0.0);
+    let dt_g = format!("blk.{layer}.ssm_dt.weight");
+    let dt_b = format!("backbone.layers.{layer}.mixer.dt_proj.weight");
+    let dt_m = format!("model.layers.{layer}.mamba.dt_proj.weight");
+    project_linear_into(
+        weights,
+        &[&dt_g, &dt_b, &dt_m],
+        dt_low,
+        &mut scratch.dt_seq[..d_inner],
+    )?;
+
+    let dt_bias_gguf = format!("blk.{layer}.ssm_dt.bias");
+    let dt_bias_bb = format!("backbone.layers.{layer}.mixer.dt_proj.bias");
+    let dt_bias_hf = format!("model.layers.{layer}.mamba.dt_proj.bias");
+    let dt_bias = cached_optional_f32_with(
+        cache,
+        weights,
+        &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf],
+        d_inner,
+    )?;
+
+    let a_g = format!("blk.{layer}.ssm_a");
+    let a_b = format!("backbone.layers.{layer}.mixer.A_log");
+    let a_m = format!("model.layers.{layer}.mamba.A_log");
+    let a_neg = cached_mamba_a_neg_with(cache, weights, &[&a_g, &a_b, &a_m], d_inner * d_state)?;
+
+    let skip_d_gguf = format!("blk.{layer}.ssm_d");
+    let skip_d_bb = format!("backbone.layers.{layer}.mixer.D");
+    let skip_d_hf = format!("model.layers.{layer}.mamba.D");
+    let d_skip = cached_required_f32_with(
+        cache,
+        weights,
+        &[&skip_d_gguf, &skip_d_bb, &skip_d_hf],
+        d_inner,
+    )?;
+
+    scratch.ssm_y.resize(d_inner, 0.0);
+    mamba1_state_step_f32(
+        ssm_state,
+        &mut scratch.ssm_y[..d_inner],
+        &scratch.conv_out[..d_inner],
+        &scratch.dt_seq[..d_inner],
+        dt_bias.as_deref(),
+        &a_neg,
+        b_vec,
+        c_vec,
+        &d_skip,
+        z_gate,
+        d_inner,
+        d_state,
+    );
+
+    scratch.out_proj.resize(hidden_dim, 0.0);
+    let out_g = format!("blk.{layer}.ssm_out.weight");
+    let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
+    let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
+    project_linear_into(
+        weights,
+        &[&out_g, &out_b, &out_m],
+        &scratch.ssm_y[..d_inner],
+        &mut scratch.out_proj[..hidden_dim],
+    )?;
+    for (h, &o) in hidden.iter_mut().zip(scratch.out_proj[..hidden_dim].iter()) {
+        *h += o;
+    }
+    Ok(())
+}
+
+/// Execution recipe for pure Selective State-Space (`Mamba-1` and `Mamba-2`) checkpoints.
 ///
-/// Uses chunked `conv1d + SiLU` and `SSD` scans during multi-token prefill (plus intra-chunk
-/// quantized matrix scoring), single-step kernels during autoregressive decode, and double-buffered
-/// ping-pong (`slot_0` / `slot_1`) `O(1)` recurrent state banks independent of `n_ctx`.
+/// Uses chunked `conv1d + SiLU` and `SSD` scans during multi-token prefill (plus batched
+/// `matmul_quant_parallel` projections), single-step kernels during autoregressive decode, and
+/// double-buffered ping-pong (`slot_0` / `slot_1`) `O(1)` recurrent state banks independent of `n_ctx`.
 #[derive(Debug, Clone)]
 pub struct Mamba2Recipe {
     /// Architecture identifier (`"mamba2"` or `"mamba"`).
@@ -191,41 +593,6 @@ pub struct Mamba2Recipe {
     pub vocab_size: usize,
     /// `RMSNorm` epsilon.
     pub rms_eps: f32,
-}
-
-struct MambaChunkScratch {
-    z_seq: Vec<f32>,
-    x_seq: Vec<f32>,
-    b_seq: Vec<f32>,
-    c_seq: Vec<f32>,
-    dt_seq: Vec<f32>,
-    conv_out_seq: Vec<f32>,
-    ssm_out_seq: Vec<f32>,
-    ime_scores: Vec<f32>,
-    slot_buf: Vec<f32>,
-}
-
-impl MambaChunkScratch {
-    fn new(
-        seq_len: usize,
-        d_inner: usize,
-        n_heads: usize,
-        n_groups: usize,
-        group_step: usize,
-        slot_floats: usize,
-    ) -> Self {
-        Self {
-            z_seq: vec![0.0_f32; seq_len * d_inner],
-            x_seq: vec![0.0_f32; seq_len * d_inner],
-            b_seq: vec![0.0_f32; seq_len * group_step],
-            c_seq: vec![0.0_f32; seq_len * group_step],
-            dt_seq: vec![0.0_f32; seq_len * n_heads],
-            conv_out_seq: vec![0.0_f32; seq_len * d_inner],
-            ssm_out_seq: vec![0.0_f32; seq_len * d_inner],
-            ime_scores: vec![0.0_f32; n_groups * seq_len * seq_len],
-            slot_buf: vec![0.0_f32; slot_floats],
-        }
-    }
 }
 
 impl Default for Mamba2Recipe {
@@ -286,105 +653,148 @@ impl Mamba2Recipe {
         )
     }
 
-    fn read_layer_norm(
-        weights: &dyn ModelWeights,
-        layer: usize,
-        hidden_dim: usize,
-    ) -> Result<Vec<f32>, K3Error> {
-        let n_attn = format!("blk.{layer}.attn_norm.weight");
-        let n_ssm = format!("blk.{layer}.ssm_norm.weight");
-        let n_b = format!("backbone.layers.{layer}.norm.weight");
-        let n_hf = format!("model.layers.{layer}.input_layernorm.weight");
-        read_required_f32(weights, &[&n_attn, &n_ssm, &n_b, &n_hf], hidden_dim)
+    fn detect_mamba1(&self, cache: Option<&CachedModelState>, weights: &dyn ModelWeights) -> bool {
+        cached_is_mamba1_with(cache, || {
+            self.architecture == "mamba"
+                || has_any_tensor(
+                    weights,
+                    &[
+                        "blk.0.ssm_x.weight",
+                        "backbone.layers.0.mixer.x_proj.weight",
+                        "model.layers.0.mamba.x_proj.weight",
+                    ],
+                )
+        })
     }
 
-    fn project_prefill_in_seq(
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "batched Mamba-2 prefill executes GEMM in_proj, chunked conv1d+SSD, ssm_norm, and GEMM out_proj"
+    )]
+    fn run_mamba2_prefill_layer(
         &self,
-        layer: usize,
-        seq_len: usize,
-        h_seq: &[f32],
-        scratch: &mut MambaChunkScratch,
-        weights: &dyn ModelWeights,
-    ) -> Result<(), K3Error> {
-        let (hidden_dim, d_inner, _d_conv, d_state, n_heads, _head_dim, n_groups) =
-            self.effective_dims();
-        let group_step = n_groups * d_state;
-        let norm_w = Self::read_layer_norm(weights, layer, hidden_dim)?;
-        let proj_dim = 2 * d_inner + 2 * group_step + n_heads;
-        let in_g = format!("blk.{layer}.ssm_in.weight");
-        let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
-        let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
-        let mut normed = vec![0.0_f32; hidden_dim];
-        for t in 0..seq_len {
-            let h_tok = &h_seq[t * hidden_dim..(t + 1) * hidden_dim];
-            rmsnorm_standard(&mut normed, h_tok, &norm_w, self.rms_eps)?;
-            let proj = project_linear_strict(weights, &[&in_g, &in_b, &in_m], &normed, proj_dim)?;
-            scratch.z_seq[t * d_inner..(t + 1) * d_inner].copy_from_slice(&proj[0..d_inner]);
-            scratch.x_seq[t * d_inner..(t + 1) * d_inner]
-                .copy_from_slice(&proj[d_inner..2 * d_inner]);
-            let b_off = 2 * d_inner;
-            let c_off = b_off + group_step;
-            let dt_off = c_off + group_step;
-            scratch.b_seq[t * group_step..(t + 1) * group_step]
-                .copy_from_slice(&proj[b_off..c_off]);
-            scratch.c_seq[t * group_step..(t + 1) * group_step]
-                .copy_from_slice(&proj[c_off..dt_off]);
-            scratch.dt_seq[t * n_heads..(t + 1) * n_heads]
-                .copy_from_slice(&proj[dt_off..dt_off + n_heads]);
-        }
-        Ok(())
-    }
-
-    fn run_prefill_layer(
-        &self,
+        cache: Option<&CachedModelState>,
         layer: usize,
         seq_len: usize,
         h_seq: &mut [f32],
-        scratch: &mut MambaChunkScratch,
+        norm_seq: &mut [f32],
+        scratch: &mut MambaScratch,
         arena: &mut PingPongRecurrentArena<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
         let (hidden_dim, d_inner, d_conv, d_state, n_heads, head_dim, n_groups) =
             self.effective_dims();
-        let conv_state_elems = d_inner * (d_conv - 1);
-        self.project_prefill_in_seq(layer, seq_len, h_seq, scratch, weights)?;
+        let bc_dim = n_groups * d_state;
+        let proj_dim = 2 * d_inner + 2 * bc_dim + n_heads;
+
+        let norm_w = read_ssm_input_norm(cache, weights, layer, hidden_dim)?;
+        for t in 0..seq_len {
+            rmsnorm_standard(
+                &mut norm_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                &norm_w,
+                self.rms_eps,
+            )?;
+        }
+
+        scratch.in_proj.resize(seq_len * proj_dim, 0.0);
+        let in_g = format!("blk.{layer}.ssm_in.weight");
+        let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
+        let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&in_g, &in_b, &in_m],
+            norm_seq,
+            seq_len,
+            hidden_dim,
+            proj_dim,
+            &mut scratch.in_proj[..seq_len * proj_dim],
+        )?;
+
+        let params = load_mamba2_layer_params(
+            cache, weights, layer, d_inner, d_conv, d_state, n_heads, n_groups,
+        )?;
+        scratch.z_seq.resize(seq_len * d_inner, 0.0);
+        scratch.xbc_seq.resize(seq_len * params.conv_channels, 0.0);
+        scratch.dt_seq.resize(seq_len * n_heads, 0.0);
+        scratch.x_proj_seq.resize(seq_len * bc_dim, 0.0); // B_seq when !conv_is_xbc
+        scratch.norm_tmp.resize(seq_len * bc_dim, 0.0); // C_seq when !conv_is_xbc
+
+        for t in 0..seq_len {
+            let p = &scratch.in_proj[t * proj_dim..(t + 1) * proj_dim];
+            scratch.z_seq[t * d_inner..(t + 1) * d_inner].copy_from_slice(&p[0..d_inner]);
+            scratch.xbc_seq[t * params.conv_channels..(t + 1) * params.conv_channels]
+                .copy_from_slice(&p[d_inner..d_inner + params.conv_channels]);
+            let b_off = 2 * d_inner;
+            let c_off = b_off + bc_dim;
+            let dt_off = c_off + bc_dim;
+            if !params.conv_is_xbc {
+                scratch.x_proj_seq[t * bc_dim..(t + 1) * bc_dim].copy_from_slice(&p[b_off..c_off]);
+                scratch.norm_tmp[t * bc_dim..(t + 1) * bc_dim].copy_from_slice(&p[c_off..dt_off]);
+            }
+            scratch.dt_seq[t * n_heads..(t + 1) * n_heads]
+                .copy_from_slice(&p[dt_off..dt_off + n_heads]);
+        }
+
+        let conv_state_elems = params.conv_channels * (d_conv - 1);
+        arena.read_slot(layer, &mut scratch.slot_buf);
+        let (conv_state, ssm_rest) = scratch.slot_buf.split_at_mut(conv_state_elems);
+        let ssm_state = &mut ssm_rest[..d_inner * d_state];
+
+        scratch.conv_out.resize(seq_len * params.conv_channels, 0.0);
+        mamba2_conv1d_silu_chunk_f32(
+            conv_state,
+            &scratch.xbc_seq[..seq_len * params.conv_channels],
+            &params.conv_weight,
+            params.conv_bias.as_deref(),
+            &mut scratch.conv_out[..seq_len * params.conv_channels],
+            seq_len,
+            params.conv_channels,
+            d_conv,
+        )?;
+
+        if params.conv_is_xbc {
+            scratch.x_proj_seq.resize(seq_len * bc_dim, 0.0);
+            scratch.norm_tmp.resize(seq_len * bc_dim, 0.0);
+            scratch.ssm_y.resize(seq_len * d_inner, 0.0);
+            for t in 0..seq_len {
+                let c_row =
+                    &scratch.conv_out[t * params.conv_channels..(t + 1) * params.conv_channels];
+                scratch.ssm_y[t * d_inner..(t + 1) * d_inner].copy_from_slice(&c_row[..d_inner]);
+                scratch.x_proj_seq[t * bc_dim..(t + 1) * bc_dim]
+                    .copy_from_slice(&c_row[d_inner..d_inner + bc_dim]);
+                scratch.norm_tmp[t * bc_dim..(t + 1) * bc_dim]
+                    .copy_from_slice(&c_row[d_inner + bc_dim..d_inner + 2 * bc_dim]);
+            }
+            scratch.conv_out[..seq_len * d_inner]
+                .copy_from_slice(&scratch.ssm_y[..seq_len * d_inner]);
+        }
 
         if seq_len > 1 {
+            scratch.ime_scores.resize(n_groups * seq_len * seq_len, 0.0);
             mamba2_ssd_intra_chunk_ime_i8(
-                &scratch.c_seq,
-                &scratch.b_seq,
-                &mut scratch.ime_scores,
+                &scratch.norm_tmp[..seq_len * bc_dim],
+                &scratch.x_proj_seq[..seq_len * bc_dim],
+                &mut scratch.ime_scores[..n_groups * seq_len * seq_len],
                 seq_len,
                 n_groups,
                 d_state,
             )?;
         }
 
-        let params = load_mamba2_layer_params(weights, layer, d_inner, d_conv, n_heads)?;
-
-        arena.read_slot(layer, &mut scratch.slot_buf);
-        let (conv_state, ssm_state) = scratch.slot_buf.split_at_mut(conv_state_elems);
-        mamba2_conv1d_silu_chunk_f32(
-            conv_state,
-            &scratch.x_seq,
-            &params.conv_weight,
-            params.conv_bias.as_deref(),
-            &mut scratch.conv_out_seq,
-            seq_len,
-            d_inner,
-            d_conv,
-        )?;
+        scratch.ssm_y.resize(seq_len * d_inner, 0.0);
         mamba2_ssd_chunk_scan_f32(
             ssm_state,
-            &mut scratch.ssm_out_seq,
-            &scratch.conv_out_seq,
-            &scratch.dt_seq,
+            &mut scratch.ssm_y[..seq_len * d_inner],
+            &scratch.conv_out[..seq_len * d_inner],
+            &scratch.dt_seq[..seq_len * n_heads],
             params.dt_bias.as_deref(),
-            &params.a_log_or_neg,
-            &scratch.b_seq,
-            &scratch.c_seq,
+            &params.a_neg,
+            &scratch.x_proj_seq[..seq_len * bc_dim],
+            &scratch.norm_tmp[..seq_len * bc_dim],
             Some(&params.d_skip),
-            Some(&scratch.z_seq),
+            Some(&scratch.z_seq[..seq_len * d_inner]),
             seq_len,
             n_heads,
             head_dim,
@@ -392,17 +802,223 @@ impl Mamba2Recipe {
             n_groups,
         )?;
 
+        if let Some(norm_w) = params.ssm_norm.as_deref() {
+            scratch.norm_tmp.resize(d_inner / n_groups.max(1), 0.0);
+            for t in 0..seq_len {
+                apply_grouped_ssm_norm(
+                    &mut scratch.ssm_y[t * d_inner..(t + 1) * d_inner],
+                    norm_w,
+                    n_groups,
+                    self.rms_eps,
+                    &mut scratch.norm_tmp,
+                )?;
+            }
+        }
+
+        scratch.out_proj.resize(seq_len * hidden_dim, 0.0);
         let out_g = format!("blk.{layer}.ssm_out.weight");
         let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
         let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&out_g, &out_b, &out_m],
+            &scratch.ssm_y[..seq_len * d_inner],
+            seq_len,
+            d_inner,
+            hidden_dim,
+            &mut scratch.out_proj[..seq_len * hidden_dim],
+        )?;
+        for (h, &o) in h_seq
+            .iter_mut()
+            .zip(scratch.out_proj[..seq_len * hidden_dim].iter())
+        {
+            *h += o;
+        }
+        arena.write_staging_slot(layer, &scratch.slot_buf);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "batched Mamba-1 prefill runs GEMM in_proj, chunked conv1d, GEMM ssm_x/ssm_dt, diagonal scan, and GEMM out_proj"
+    )]
+    fn run_mamba1_prefill_layer(
+        &self,
+        cache: Option<&CachedModelState>,
+        layer: usize,
+        seq_len: usize,
+        h_seq: &mut [f32],
+        norm_seq: &mut [f32],
+        scratch: &mut MambaScratch,
+        arena: &mut PingPongRecurrentArena<'_>,
+        weights: &dyn ModelWeights,
+    ) -> Result<(), K3Error> {
+        let (hidden_dim, d_inner, d_conv, d_state, _n_heads, _head_dim, _n_groups) =
+            self.effective_dims();
+        let norm_w = read_ssm_input_norm(cache, weights, layer, hidden_dim)?;
         for t in 0..seq_len {
-            let ssm_tok = &scratch.ssm_out_seq[t * d_inner..(t + 1) * d_inner];
-            let out_proj =
-                project_linear_strict(weights, &[&out_g, &out_b, &out_m], ssm_tok, hidden_dim)?;
-            let h_tok = &mut h_seq[t * hidden_dim..(t + 1) * hidden_dim];
-            for (h, &o) in h_tok.iter_mut().zip(out_proj.iter()) {
-                *h += o;
-            }
+            rmsnorm_standard(
+                &mut norm_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                &h_seq[t * hidden_dim..(t + 1) * hidden_dim],
+                &norm_w,
+                self.rms_eps,
+            )?;
+        }
+
+        scratch.in_proj.resize(seq_len * 2 * d_inner, 0.0);
+        let in_g = format!("blk.{layer}.ssm_in.weight");
+        let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
+        let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&in_g, &in_b, &in_m],
+            norm_seq,
+            seq_len,
+            hidden_dim,
+            2 * d_inner,
+            &mut scratch.in_proj[..seq_len * 2 * d_inner],
+        )?;
+
+        scratch.xbc_seq.resize(seq_len * d_inner, 0.0);
+        scratch.z_seq.resize(seq_len * d_inner, 0.0);
+        for t in 0..seq_len {
+            let p = &scratch.in_proj[t * 2 * d_inner..(t + 1) * 2 * d_inner];
+            scratch.xbc_seq[t * d_inner..(t + 1) * d_inner].copy_from_slice(&p[..d_inner]);
+            scratch.z_seq[t * d_inner..(t + 1) * d_inner].copy_from_slice(&p[d_inner..]);
+        }
+
+        let cw_g = format!("blk.{layer}.ssm_conv1d.weight");
+        let cw_b = format!("backbone.layers.{layer}.mixer.conv1d.weight");
+        let cw_m = format!("model.layers.{layer}.mamba.conv1d.weight");
+        let conv_w =
+            cached_required_f32_with(cache, weights, &[&cw_g, &cw_b, &cw_m], d_inner * d_conv)?;
+        let conv_bias_gguf = format!("blk.{layer}.ssm_conv1d.bias");
+        let conv_bias_bb = format!("backbone.layers.{layer}.mixer.conv1d.bias");
+        let conv_bias_hf = format!("model.layers.{layer}.mamba.conv1d.bias");
+        let conv_b = cached_optional_f32_with(
+            cache,
+            weights,
+            &[&conv_bias_gguf, &conv_bias_bb, &conv_bias_hf],
+            d_inner,
+        )?;
+
+        let conv_state_elems = d_inner * (d_conv - 1);
+        arena.read_slot(layer, &mut scratch.slot_buf);
+        let (conv_state, ssm_rest) = scratch.slot_buf.split_at_mut(conv_state_elems);
+        let ssm_state = &mut ssm_rest[..d_inner * d_state];
+
+        scratch.conv_out.resize(seq_len * d_inner, 0.0);
+        mamba2_conv1d_silu_chunk_f32(
+            conv_state,
+            &scratch.xbc_seq[..seq_len * d_inner],
+            &conv_w,
+            conv_b.as_deref(),
+            &mut scratch.conv_out[..seq_len * d_inner],
+            seq_len,
+            d_inner,
+            d_conv,
+        )?;
+
+        let dt_rank = resolve_mamba1_dt_rank(weights, layer, d_inner, d_state)?;
+        let x_proj_dim = dt_rank + 2 * d_state;
+        scratch.x_proj_seq.resize(seq_len * x_proj_dim, 0.0);
+        let x_g = format!("blk.{layer}.ssm_x.weight");
+        let x_b = format!("backbone.layers.{layer}.mixer.x_proj.weight");
+        let x_m = format!("model.layers.{layer}.mamba.x_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&x_g, &x_b, &x_m],
+            &scratch.conv_out[..seq_len * d_inner],
+            seq_len,
+            d_inner,
+            x_proj_dim,
+            &mut scratch.x_proj_seq[..seq_len * x_proj_dim],
+        )?;
+
+        // Pack dt_low rows contiguously in scratch.norm_tmp for batched ssm_dt projection.
+        scratch.norm_tmp.resize(seq_len * dt_rank, 0.0);
+        for t in 0..seq_len {
+            scratch.norm_tmp[t * dt_rank..(t + 1) * dt_rank]
+                .copy_from_slice(&scratch.x_proj_seq[t * x_proj_dim..t * x_proj_dim + dt_rank]);
+        }
+        scratch.dt_seq.resize(seq_len * d_inner, 0.0);
+        let dt_g = format!("blk.{layer}.ssm_dt.weight");
+        let dt_b = format!("backbone.layers.{layer}.mixer.dt_proj.weight");
+        let dt_m = format!("model.layers.{layer}.mamba.dt_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&dt_g, &dt_b, &dt_m],
+            &scratch.norm_tmp[..seq_len * dt_rank],
+            seq_len,
+            dt_rank,
+            d_inner,
+            &mut scratch.dt_seq[..seq_len * d_inner],
+        )?;
+
+        let dt_bias_gguf = format!("blk.{layer}.ssm_dt.bias");
+        let dt_bias_bb = format!("backbone.layers.{layer}.mixer.dt_proj.bias");
+        let dt_bias_hf = format!("model.layers.{layer}.mamba.dt_proj.bias");
+        let dt_bias = cached_optional_f32_with(
+            cache,
+            weights,
+            &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf],
+            d_inner,
+        )?;
+
+        let a_g = format!("blk.{layer}.ssm_a");
+        let a_b = format!("backbone.layers.{layer}.mixer.A_log");
+        let a_m = format!("model.layers.{layer}.mamba.A_log");
+        let a_neg =
+            cached_mamba_a_neg_with(cache, weights, &[&a_g, &a_b, &a_m], d_inner * d_state)?;
+
+        let skip_d_gguf = format!("blk.{layer}.ssm_d");
+        let skip_d_bb = format!("backbone.layers.{layer}.mixer.D");
+        let skip_d_hf = format!("model.layers.{layer}.mamba.D");
+        let d_skip = cached_required_f32_with(
+            cache,
+            weights,
+            &[&skip_d_gguf, &skip_d_bb, &skip_d_hf],
+            d_inner,
+        )?;
+
+        scratch.ssm_y.resize(seq_len * d_inner, 0.0);
+        for t in 0..seq_len {
+            let xp = &scratch.x_proj_seq[t * x_proj_dim..(t + 1) * x_proj_dim];
+            mamba1_state_step_f32(
+                ssm_state,
+                &mut scratch.ssm_y[t * d_inner..(t + 1) * d_inner],
+                &scratch.conv_out[t * d_inner..(t + 1) * d_inner],
+                &scratch.dt_seq[t * d_inner..(t + 1) * d_inner],
+                dt_bias.as_deref(),
+                &a_neg,
+                &xp[dt_rank..dt_rank + d_state],
+                &xp[dt_rank + d_state..x_proj_dim],
+                &d_skip,
+                &scratch.z_seq[t * d_inner..(t + 1) * d_inner],
+                d_inner,
+                d_state,
+            );
+        }
+
+        scratch.out_proj.resize(seq_len * hidden_dim, 0.0);
+        let out_g = format!("blk.{layer}.ssm_out.weight");
+        let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
+        let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
+        matmul_linear_batch_strict(
+            weights,
+            &[&out_g, &out_b, &out_m],
+            &scratch.ssm_y[..seq_len * d_inner],
+            seq_len,
+            d_inner,
+            hidden_dim,
+            &mut scratch.out_proj[..seq_len * hidden_dim],
+        )?;
+        for (h, &o) in h_seq
+            .iter_mut()
+            .zip(scratch.out_proj[..seq_len * hidden_dim].iter())
+        {
+            *h += o;
         }
         arena.write_staging_slot(layer, &scratch.slot_buf);
         Ok(())
@@ -438,53 +1054,83 @@ impl Mamba2Recipe {
             });
         }
 
-        let (hidden_dim, d_inner, d_conv, d_state, n_heads, _head_dim, n_groups) =
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
+        let (hidden_dim, d_inner, d_conv, d_state, _n_heads, _head_dim, n_groups) =
             self.effective_dims();
         let num_layers = self.num_layers.max(1);
 
-        let mut h_seq = Vec::with_capacity(seq_len * hidden_dim);
-        for &tok in &prompt {
-            h_seq.extend_from_slice(&embed_token_strict(tok, hidden_dim, weights)?);
-        }
-
-        let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
-        let slot_floats = d_inner * (d_conv - 1) + d_inner * d_state;
-        let mut scratch = MambaChunkScratch::new(
-            seq_len,
-            d_inner,
-            n_heads,
-            n_groups,
-            n_groups * d_state,
-            slot_floats,
-        );
-        let mut arena = PingPongRecurrentArena::open(ctx.kv_cache_mut(), num_layers, slot_floats);
-
-        for layer in 0..num_layers {
-            self.run_prefill_layer(
-                layer,
-                seq_len,
-                &mut h_seq,
-                &mut scratch,
-                &mut arena,
+        let mut h_seq = vec![0.0_f32; seq_len * hidden_dim];
+        for (t, &tok) in prompt.iter().enumerate() {
+            embed_token_into(
+                tok,
+                hidden_dim,
                 weights,
+                &mut h_seq[t * hidden_dim..(t + 1) * hidden_dim],
             )?;
         }
 
-        let mut final_logits = if compute_logits {
-            vec![0.0_f32; logits_len]
+        let is_mamba1 = self.detect_mamba1(cache, weights);
+        let conv_channels_max = if is_mamba1 {
+            d_inner
         } else {
-            Vec::new()
+            probe_ssm_conv_channels(weights, 0, d_inner, d_conv, n_groups, d_state)
+                .map_or(d_inner, |(c, _)| c)
         };
-        if !final_logits.is_empty() {
-            let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
-            finalize_scaled_logits(last_hidden, self.rms_eps, 1.0, &mut final_logits, weights)?;
+        let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
+        let mut scratch = MambaScratch {
+            slot_buf: vec![0.0_f32; slot_floats],
+            ..MambaScratch::default()
+        };
+        let compute_logits = ctx.compute_logits();
+        let logits_len = ctx.logits().len();
+        let mut norm_seq = vec![0.0_f32; seq_len * hidden_dim];
+        let mut arena = PingPongRecurrentArena::open(ctx.kv_cache_mut(), num_layers, slot_floats);
+
+        for layer in 0..num_layers {
+            if is_mamba1 {
+                self.run_mamba1_prefill_layer(
+                    cache,
+                    layer,
+                    seq_len,
+                    &mut h_seq,
+                    &mut norm_seq,
+                    &mut scratch,
+                    &mut arena,
+                    weights,
+                )?;
+            } else {
+                self.run_mamba2_prefill_layer(
+                    cache,
+                    layer,
+                    seq_len,
+                    &mut h_seq,
+                    &mut norm_seq,
+                    &mut scratch,
+                    &mut arena,
+                    weights,
+                )?;
+            }
         }
 
         let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
-        arena.commit(step_num);
-        if !final_logits.is_empty() {
+        if compute_logits && logits_len > 0 {
+            let mut final_logits = vec![0.0_f32; logits_len];
+            let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
+            finalize_scaled_logits(
+                cache,
+                last_hidden,
+                self.rms_eps,
+                1.0,
+                false,
+                &mut final_logits,
+                weights,
+                &mut norm_seq[..hidden_dim],
+            )?;
+            arena.commit(step_num);
             ctx.logits_mut().copy_from_slice(&final_logits);
+        } else {
+            arena.commit(step_num);
         }
         let _ = ctx.advance_position(seq_len)?;
         Ok(())
@@ -492,6 +1138,7 @@ impl Mamba2Recipe {
 
     fn execute_single_token(
         &self,
+        cache: Option<&CachedModelState>,
         tok: u32,
         pos: usize,
         logits: &mut [f32],
@@ -501,39 +1148,82 @@ impl Mamba2Recipe {
         let (hidden_dim, d_inner, d_conv, d_state, n_heads, head_dim, n_groups) =
             self.effective_dims();
         let num_layers = self.num_layers.max(1);
-        let conv_state_elems = d_inner * (d_conv - 1);
-        let slot_floats = conv_state_elems + d_inner * d_state;
+        let is_mamba1 = self.detect_mamba1(cache, weights);
+        let conv_channels_max = if is_mamba1 {
+            d_inner
+        } else {
+            probe_ssm_conv_channels(weights, 0, d_inner, d_conv, n_groups, d_state)
+                .map_or(d_inner, |(c, _)| c)
+        };
+        let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
 
-        let mut hidden = embed_token_strict(tok, hidden_dim, weights)?;
+        let mut hidden = vec![0.0_f32; hidden_dim];
+        embed_token_into(tok, hidden_dim, weights, &mut hidden)?;
         let mut slot_buf = vec![0.0_f32; slot_floats];
+        let mut scratch = MambaScratch::default();
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
         let mut normed = vec![0.0_f32; hidden_dim];
 
         for layer in 0..num_layers {
-            let norm_w = Self::read_layer_norm(weights, layer, hidden_dim)?;
+            let norm_w = read_ssm_input_norm(cache, weights, layer, hidden_dim)?;
             rmsnorm_standard(&mut normed, &hidden, &norm_w, self.rms_eps)?;
 
             arena.read_slot(layer, &mut slot_buf);
-            let (conv_state, ssm_state) = slot_buf.split_at_mut(conv_state_elems);
-            run_mamba2_layer_step(
-                layer,
-                &normed,
-                &mut hidden,
-                conv_state,
-                ssm_state,
-                d_inner,
-                d_conv,
-                d_state,
-                n_heads,
-                head_dim,
-                n_groups,
-                weights,
-            )?;
+            if is_mamba1 {
+                let conv_elems = d_inner * (d_conv - 1);
+                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
+                let ssm_state = &mut ssm_rest[..d_inner * d_state];
+                run_mamba1_layer_step(
+                    cache,
+                    layer,
+                    &normed,
+                    &mut hidden,
+                    conv_state,
+                    ssm_state,
+                    d_inner,
+                    d_conv,
+                    d_state,
+                    weights,
+                    &mut scratch,
+                )?;
+            } else {
+                let (conv_ch, _) =
+                    probe_ssm_conv_channels(weights, layer, d_inner, d_conv, n_groups, d_state)?;
+                let conv_elems = conv_ch * (d_conv - 1);
+                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
+                let ssm_state = &mut ssm_rest[..d_inner * d_state];
+                run_mamba2_layer_step(
+                    cache,
+                    layer,
+                    &normed,
+                    &mut hidden,
+                    conv_state,
+                    ssm_state,
+                    d_inner,
+                    d_conv,
+                    d_state,
+                    n_heads,
+                    head_dim,
+                    n_groups,
+                    self.rms_eps,
+                    weights,
+                    &mut scratch,
+                )?;
+            }
             arena.write_staging_slot(layer, &slot_buf);
         }
 
         if !logits.is_empty() {
-            finalize_scaled_logits(&hidden, self.rms_eps, 1.0, logits, weights)?;
+            finalize_scaled_logits(
+                cache,
+                &hidden,
+                self.rms_eps,
+                1.0,
+                false,
+                logits,
+                weights,
+                &mut normed,
+            )?;
         }
 
         let step_num = u32::try_from(pos + 1).unwrap_or(u32::MAX);
@@ -568,8 +1258,10 @@ impl ArchRecipe for Mamba2Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
+        let cache_arc = model_cache_for(weights);
+        let cache = cache_arc.as_deref();
         run_decode_with(ctx, self.architecture, |tok, pos, kv, logits| {
-            self.execute_single_token(tok, pos, logits, kv, weights)
+            self.execute_single_token(cache, tok, pos, logits, kv, weights)
         })
     }
 }

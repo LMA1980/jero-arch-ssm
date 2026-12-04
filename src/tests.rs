@@ -578,7 +578,7 @@ fn test_rwkv7_recipe_forward_and_hf_safetensors_aliases() {
         recipe.prefill_step(&mut ctx, &weights).unwrap();
         assert_eq!(ctx.position(), 2);
     }
-    assert_eq!(inspect_ping_pong_header(&kv_gguf), Some((0, 2)));
+    assert_eq!(inspect_ping_pong_header(&kv_gguf), Some((1, 2)));
     {
         let mut ctx = ExecutionContext::new_prefill_chunk(
             &[6_u32],
@@ -593,7 +593,7 @@ fn test_rwkv7_recipe_forward_and_hf_safetensors_aliases() {
         recipe.decode_step(&mut ctx, &weights).unwrap();
         assert_eq!(ctx.position(), 3);
     }
-    assert_eq!(inspect_ping_pong_header(&kv_gguf), Some((1, 3)));
+    assert_eq!(inspect_ping_pong_header(&kv_gguf), Some((0, 3)));
     assert!(logits_gguf.iter().all(|v| v.is_finite()));
 
     // Verify SafeTensorsFile with HF `rwkv.blocks.*` names yields identical output.
@@ -1288,4 +1288,684 @@ fn negative_out_of_bounds_token_logits_and_matvec_validation() {
         matvec_any(&mut out, &mat_view, &[1.0, f32::INFINITY, 0.0, 0.0]),
         Err(K3Error::TensorBoundsError { .. })
     ));
+}
+
+#[test]
+fn stage1_lfm2_token_embd_norm_qknorm_shortconv_tied_and_batched_parity() {
+    let schedule = vec![
+        HybridLayerKind::Lfm2ShortConv {
+            recurrent_layer_slot: 0,
+        },
+        HybridLayerKind::GqaAttention { kv_layer_slot: 0 },
+    ];
+    let dims = HybridTestDims::compact(None);
+    let mut gguf_w = build_hybrid_weights(&schedule, dims);
+    // Upstream LFM2-350M-Q8_0 uses `token_embd_norm.weight` (no `output_norm.weight`) and tied `token_embd.weight`.
+    let norm_vec = gguf_w.tensors.remove("output_norm.weight").unwrap();
+    gguf_w.insert_raw(
+        "token_embd_norm.weight",
+        norm_vec.0,
+        &norm_vec.1,
+        norm_vec.2,
+    );
+    gguf_w.tensors.remove("output.weight");
+    // Layer 1 GQA with optional QK-norm weights.
+    gguf_w.fill_ones("blk.1.attn_q_norm.weight", 2);
+    gguf_w.fill_ones("blk.1.attn_k_norm.weight", 2);
+
+    let mut recipe = HybridSsmTransformerRecipe::from_schedule("lfm2", schedule);
+    recipe.hidden_dim = dims.hidden;
+    recipe.ffn_dim = dims.ffn_dim;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 2;
+    recipe.shortconv_l_cache = dims.l_cache;
+    recipe.vocab_size = dims.vocab;
+
+    let arena_floats = 1024;
+    let mut kv_batched = vec![0.0_f32; arena_floats];
+    let mut logits_batched = vec![0.0_f32; dims.vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 5], 64, &mut logits_batched, &mut kv_batched)
+                .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf_w).unwrap();
+        assert_eq!(ctx.position(), 3);
+    }
+
+    // Verify token-by-token prefill matches batched prefill closely.
+    let mut kv_seq = vec![0.0_f32; arena_floats];
+    let mut logits_seq = vec![0.0_f32; dims.vocab];
+    for (pos, &tok) in [1_u32, 3, 5].iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &prompt_tok,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf_w).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_seq);
+
+    // Verify HF `model.embedding_norm.weight` alias on SafeTensorsFile matches GGUF.
+    let mut hf_w = DeterministicWeights::new();
+    for (name, (q, shape, bytes)) in &gguf_w.tensors {
+        let mapped = match name.as_str() {
+            "token_embd.weight" => "model.embed_tokens.weight".to_owned(),
+            "token_embd_norm.weight" => "model.embedding_norm.weight".to_owned(),
+            other => other
+                .replace("blk.", "model.layers.")
+                .replace(".attn_norm.weight", ".input_layernorm.weight")
+                .replace(".attn_q.weight", ".self_attn.q_proj.weight")
+                .replace(".attn_k.weight", ".self_attn.k_proj.weight")
+                .replace(".attn_v.weight", ".self_attn.v_proj.weight")
+                .replace(".attn_output.weight", ".self_attn.o_proj.weight")
+                .replace(".attn_q_norm.weight", ".self_attn.q_layernorm.weight")
+                .replace(".attn_k_norm.weight", ".self_attn.k_layernorm.weight")
+                .replace(".shortconv.in_proj.weight", ".conv.in_proj.weight")
+                .replace(".shortconv.conv.weight", ".conv.conv.weight")
+                .replace(".shortconv.conv.bias", ".conv.conv.bias")
+                .replace(".shortconv.out_proj.weight", ".conv.out_proj.weight")
+                .replace(".ffn_norm.weight", ".post_attention_layernorm.weight")
+                .replace(".ffn_gate.weight", ".mlp.gate_proj.weight")
+                .replace(".ffn_up.weight", ".mlp.up_proj.weight")
+                .replace(".ffn_down.weight", ".mlp.down_proj.weight"),
+        };
+        hf_w.insert_raw(&mapped, *q, shape, bytes.clone());
+    }
+    let st_bytes = hf_w.to_safetensors_bytes(&[("general.architecture", "lfm2")]);
+    let st = SafeTensorsFile::from_bytes(&st_bytes).expect("parse LFM2 safetensors");
+    let mut kv_st = vec![0.0_f32; arena_floats];
+    let mut logits_st = vec![0.0_f32; dims.vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 5], 64, &mut logits_st, &mut kv_st).unwrap();
+        recipe.prefill_step(&mut ctx, &st).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_st);
+}
+
+#[test]
+fn stage1_granite_and_granitehybrid_xbc_nope_scaling_and_ssm_heads() {
+    // 1) Dense Granite: `logit_scale` must divide final logits (4.0 -> exact 0.25x scaling).
+    let g_sched = vec![HybridLayerKind::GqaAttention { kv_layer_slot: 0 }];
+    let g_dims = HybridTestDims::compact(None);
+    let g_weights = build_hybrid_weights(&g_sched, g_dims);
+    let mut granite_unit = GraniteRecipe::new();
+    granite_unit.num_layers = 1;
+    granite_unit.hidden_dim = g_dims.hidden;
+    granite_unit.ffn_dim = g_dims.ffn_dim;
+    granite_unit.n_heads_q = 2;
+    granite_unit.n_heads_kv = 1;
+    granite_unit.head_dim = 2;
+    granite_unit.vocab_size = g_dims.vocab;
+    granite_unit.embedding_scale = 2.5;
+    granite_unit.residual_scale = 0.22;
+    granite_unit.attention_scale = Some(0.125);
+    granite_unit.logit_scale = 1.0;
+
+    let mut granite_div4 = granite_unit.clone();
+    granite_div4.logit_scale = 4.0;
+
+    let mut kv_u = vec![0.0_f32; 512];
+    let mut logits_u = vec![0.0_f32; g_dims.vocab];
+    {
+        let mut ctx = ExecutionContext::new(&[0_u32, 2, 4], 64, &mut logits_u, &mut kv_u).unwrap();
+        granite_unit.prefill_step(&mut ctx, &g_weights).unwrap();
+    }
+    let mut kv_d = vec![0.0_f32; 512];
+    let mut logits_d = vec![0.0_f32; g_dims.vocab];
+    {
+        let mut ctx = ExecutionContext::new(&[0_u32, 2, 4], 64, &mut logits_d, &mut kv_d).unwrap();
+        granite_div4.prefill_step(&mut ctx, &g_weights).unwrap();
+    }
+    let scaled_expected: Vec<f32> = logits_u.iter().map(|&v| v * 0.25).collect();
+    assert_parity_slices(&scaled_expected, &logits_d);
+
+    // 2) Granite-4 hybrid: NoPE (`use_rope=false`), auto-inferred `ssm_heads=4` != `n_heads_q=2`,
+    //    `xBC` conv1d (`d_inner + 2*n_groups*d_state`), `ssm_norm.weight`, and `pre_ff_layernorm`.
+    let hybrid_sched = vec![
+        HybridLayerKind::Mamba2Ssd {
+            recurrent_layer_slot: 0,
+        },
+        HybridLayerKind::GqaAttention { kv_layer_slot: 0 },
+    ];
+    let mut hybrid_dims = HybridTestDims::compact(None);
+    hybrid_dims.hidden = 4;
+    hybrid_dims.d_inner = 8;
+    hybrid_dims.ssm_heads = 4;
+    hybrid_dims.ssm_groups = 1;
+    hybrid_dims.d_state = 2;
+    hybrid_dims.d_conv = 2;
+    let mut hybrid_w = build_hybrid_weights(&hybrid_sched, hybrid_dims);
+    // Replace layer-0 conv1d with full xBC channels (8 + 2*1*2 = 12), add `ssm_norm`, and test `pre_ff_layernorm`.
+    let conv_xbc = hybrid_dims.d_inner + 2 * hybrid_dims.ssm_groups * hybrid_dims.d_state;
+    hybrid_w.fill_pattern(
+        "blk.0.ssm_conv1d.weight",
+        &[hybrid_dims.d_conv, conv_xbc],
+        0.08,
+        0.01,
+    );
+    hybrid_w.insert_f32(
+        "blk.0.ssm_conv1d.bias",
+        &[conv_xbc],
+        &vec![0.02_f32; conv_xbc],
+    );
+    hybrid_w.fill_ones("blk.0.ssm_norm.weight", hybrid_dims.d_inner);
+    let ffn_n = hybrid_w.tensors.remove("blk.0.ffn_norm.weight").unwrap();
+    hybrid_w.insert_raw("blk.0.pre_ff_layernorm.weight", ffn_n.0, &ffn_n.1, ffn_n.2);
+
+    let mut hybrid_recipe =
+        HybridSsmTransformerRecipe::from_schedule("granitehybrid", hybrid_sched);
+    hybrid_recipe.hidden_dim = hybrid_dims.hidden;
+    hybrid_recipe.ffn_dim = hybrid_dims.ffn_dim;
+    hybrid_recipe.n_heads_q = 2;
+    hybrid_recipe.n_heads_kv = 1;
+    hybrid_recipe.head_dim = 2;
+    hybrid_recipe.d_inner = hybrid_dims.d_inner;
+    hybrid_recipe.d_conv = hybrid_dims.d_conv;
+    hybrid_recipe.d_state = hybrid_dims.d_state;
+    hybrid_recipe.ssm_heads = 0; // Verify automatic inference from `blk.0.ssm_a` (`len=4` != `n_heads_q=2`).
+    hybrid_recipe.n_groups = hybrid_dims.ssm_groups;
+    hybrid_recipe.vocab_size = hybrid_dims.vocab;
+
+    let mut kv_batched = vec![0.0_f32; 2048];
+    let mut logits_batched = vec![0.0_f32; hybrid_dims.vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 4], 64, &mut logits_batched, &mut kv_batched).unwrap();
+        hybrid_recipe.prefill_step(&mut ctx, &hybrid_w).unwrap();
+        assert_eq!(ctx.position(), 2);
+    }
+    let mut kv_seq = vec![0.0_f32; 2048];
+    let mut logits_seq = vec![0.0_f32; hybrid_dims.vocab];
+    for (pos, &tok) in [1_u32, 4].iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &prompt_tok,
+            64,
+            pos,
+            pos == 1,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        hybrid_recipe.prefill_step(&mut ctx, &hybrid_w).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_seq);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds full 2-layer authoritative RWKV-7 Goose checkpoint and checks batched vs decode parity"
+)]
+fn stage1_rwkv7_authoritative_goose_lerp_fused_lora_vfirst_groupnorm_and_prefill_parity() {
+    const HIDDEN: usize = 4;
+    let hidden = HIDDEN;
+    let ffn = 8_usize;
+    let n_heads = 2_usize;
+    let head_size = 2_usize;
+    let vocab = 8_usize;
+    let rank = 2_usize;
+
+    let mut w = DeterministicWeights::new();
+    w.fill_pattern("token_embd.weight", &[vocab, hidden], 0.15, 0.02);
+    w.fill_ones("token_embd_norm.weight", hidden);
+    w.insert_f32("token_embd_norm.bias", &[hidden], &[0.01; HIDDEN]);
+    w.fill_ones("output_norm.weight", hidden);
+    w.insert_f32("output_norm.bias", &[hidden], &[0.02; HIDDEN]);
+    w.fill_pattern("output.weight", &[vocab, hidden], 0.1, 0.015);
+
+    for layer in 0..2 {
+        let sc = 0.02 * f32::from(u8::try_from(layer + 1).unwrap_or(1));
+        w.fill_ones(&format!("blk.{layer}.attn_norm.weight"), hidden);
+        w.insert_f32(
+            &format!("blk.{layer}.attn_norm.bias"),
+            &[hidden],
+            &[0.01; HIDDEN],
+        );
+        w.fill_ones(&format!("blk.{layer}.attn_norm_2.weight"), hidden);
+        w.insert_f32(
+            &format!("blk.{layer}.attn_norm_2.bias"),
+            &[hidden],
+            &[-0.01; HIDDEN],
+        );
+
+        // 6 stacked lerp vectors `[w, k, v, r, g, a]`.
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_lerp_fused.weight"),
+            &[hidden, 1, 1, 6],
+            0.2,
+            0.03,
+        );
+        for name in ["time_mix_r", "time_mix_k", "time_mix_v", "time_mix_output"] {
+            w.fill_pattern(
+                &format!("blk.{layer}.{name}.weight"),
+                &[hidden, hidden],
+                0.05,
+                sc,
+            );
+            w.insert_f32(
+                &format!("blk.{layer}.{name}.bias"),
+                &[hidden],
+                &[0.01; HIDDEN],
+            );
+        }
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_w0"),
+            &[hidden],
+            &[-0.2; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_w1.weight"),
+            &[rank, hidden],
+            0.05,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_w2.weight"),
+            &[hidden, rank],
+            0.04,
+            sc,
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_a0"),
+            &[hidden],
+            &[0.1; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_a1.weight"),
+            &[rank, hidden],
+            0.03,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_a2.weight"),
+            &[hidden, rank],
+            0.04,
+            sc,
+        );
+        if layer > 0 {
+            w.insert_f32(
+                &format!("blk.{layer}.time_mix_v0"),
+                &[hidden],
+                &[0.15; HIDDEN],
+            );
+            w.fill_pattern(
+                &format!("blk.{layer}.time_mix_v1.weight"),
+                &[rank, hidden],
+                0.03,
+                sc,
+            );
+            w.fill_pattern(
+                &format!("blk.{layer}.time_mix_v2.weight"),
+                &[hidden, rank],
+                0.02,
+                sc,
+            );
+        }
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_g1.weight"),
+            &[rank, hidden],
+            0.04,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.time_mix_g2.weight"),
+            &[hidden, rank],
+            0.05,
+            sc,
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_k_k"),
+            &[hidden],
+            &[0.5; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_k_a"),
+            &[hidden],
+            &[0.25; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_r_k"),
+            &[head_size, n_heads],
+            &[0.15; HIDDEN],
+        );
+        w.fill_ones(&format!("blk.{layer}.time_mix_ln.weight"), hidden);
+        w.insert_f32(
+            &format!("blk.{layer}.time_mix_ln.bias"),
+            &[hidden],
+            &[0.02; HIDDEN],
+        );
+        w.insert_f32(
+            &format!("blk.{layer}.channel_mix_lerp_k"),
+            &[hidden],
+            &[0.4; HIDDEN],
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.channel_mix_key.weight"),
+            &[ffn, hidden],
+            0.04,
+            sc,
+        );
+        w.fill_pattern(
+            &format!("blk.{layer}.channel_mix_value.weight"),
+            &[hidden, ffn],
+            0.03,
+            sc,
+        );
+    }
+
+    let mut recipe = Rwkv7Recipe::new();
+    recipe.num_layers = 2;
+    recipe.hidden_dim = hidden;
+    recipe.ffn_dim = ffn;
+    recipe.n_heads = n_heads;
+    recipe.head_size = head_size;
+    recipe.vocab_size = vocab;
+
+    let slot_floats = 2 * hidden + n_heads * head_size * head_size;
+    let arena_len = RECURRENT_HEADER_FLOATS + 2 * 2 * slot_floats;
+
+    let mut kv_batched = vec![0.0_f32; arena_len];
+    let mut logits_batched = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 5], 64, &mut logits_batched, &mut kv_batched)
+                .unwrap();
+        recipe.prefill_step(&mut ctx, &w).unwrap();
+        assert_eq!(ctx.position(), 3);
+    }
+    assert!(logits_batched.iter().all(|v| v.is_finite()));
+    assert!(logits_batched.iter().any(|&v| v.abs() > 1e-6));
+
+    // Sequential 1-token prefill steps (which cannot skip `v_first`) match batched 3-token prefill!
+    let mut kv_seq = vec![0.0_f32; arena_len];
+    let mut logits_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [1_u32, 3, 5].iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &prompt_tok,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        recipe.prefill_step(&mut ctx, &w).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_seq);
+
+    // Next decode token advances from position 3 cleanly on both paths.
+    let mut logits_dec_b = vec![0.0_f32; vocab];
+    let mut logits_dec_s = vec![0.0_f32; vocab];
+    {
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &[2_u32],
+            64,
+            3,
+            true,
+            &mut logits_dec_b,
+            &mut kv_batched,
+        )
+        .unwrap();
+        ctx.prepare_decode(2).unwrap();
+        recipe.decode_step(&mut ctx, &w).unwrap();
+    }
+    {
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &[2_u32],
+            64,
+            3,
+            true,
+            &mut logits_dec_s,
+            &mut kv_seq,
+        )
+        .unwrap();
+        ctx.prepare_decode(2).unwrap();
+        recipe.decode_step(&mut ctx, &w).unwrap();
+    }
+    assert_parity_slices(&logits_dec_b, &logits_dec_s);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Mamba-1 GGUF/HF A_log parity, sequential/batched parity, and Mamba-2 xBC/ssm_norm"
+)]
+fn stage1_mamba1_and_mamba2_alog_sign_and_xbc_ssm_norm_parity() {
+    const D_INNER: usize = 6;
+    let hidden = 4_usize;
+    let d_inner = D_INNER;
+    let d_conv = 3_usize;
+    let d_state = 2_usize;
+    let dt_rank = 2_usize;
+    let vocab = 8_usize;
+
+    let mut m1_gguf = DeterministicWeights::new();
+    m1_gguf.fill_pattern("token_embd.weight", &[vocab, hidden], 0.2, 0.03);
+    m1_gguf.fill_ones("output_norm.weight", hidden);
+    m1_gguf.fill_pattern("output.weight", &[vocab, hidden], 0.1, 0.02);
+    m1_gguf.fill_ones("blk.0.attn_norm.weight", hidden);
+    m1_gguf.fill_pattern("blk.0.ssm_in.weight", &[2 * d_inner, hidden], 0.05, 0.01);
+    m1_gguf.fill_pattern("blk.0.ssm_conv1d.weight", &[d_conv, d_inner], 0.1, 0.02);
+    m1_gguf.insert_f32("blk.0.ssm_conv1d.bias", &[d_inner], &[0.02; D_INNER]);
+    m1_gguf.fill_pattern(
+        "blk.0.ssm_x.weight",
+        &[dt_rank + 2 * d_state, d_inner],
+        0.06,
+        0.01,
+    );
+    m1_gguf.fill_pattern("blk.0.ssm_dt.weight", &[d_inner, dt_rank], 0.07, 0.01);
+    m1_gguf.insert_f32("blk.0.ssm_dt.bias", &[d_inner], &[0.1; D_INNER]);
+    // GGUF stores negative `-exp(A_log)` directly; HF SafeTensors stores positive `A_log`.
+    let a_log = 0.5_f32;
+    let a_neg = -a_log.exp();
+    m1_gguf.insert_f32(
+        "blk.0.ssm_a",
+        &[d_inner, d_state],
+        &vec![a_neg; d_inner * d_state],
+    );
+    m1_gguf.insert_f32("blk.0.ssm_d", &[d_inner], &[0.75; D_INNER]);
+    m1_gguf.fill_pattern("blk.0.ssm_out.weight", &[hidden, d_inner], 0.04, 0.02);
+
+    let mut m1_hf = DeterministicWeights::new();
+    for (name, (q, shape, bytes)) in &m1_gguf.tensors {
+        let mapped = match name.as_str() {
+            "token_embd.weight" => "backbone.embeddings.weight".to_owned(),
+            "output_norm.weight" => "backbone.norm_f.weight".to_owned(),
+            "output.weight" => "lm_head.weight".to_owned(),
+            "blk.0.ssm_a" => {
+                m1_hf.insert_f32(
+                    "backbone.layers.0.mixer.A_log",
+                    shape,
+                    &vec![a_log; d_inner * d_state],
+                );
+                continue;
+            }
+            other => other
+                .replace("blk.0.", "backbone.layers.0.")
+                .replace(".attn_norm.weight", ".norm.weight")
+                .replace(".ssm_in.weight", ".mixer.in_proj.weight")
+                .replace(".ssm_conv1d.", ".mixer.conv1d.")
+                .replace(".ssm_x.weight", ".mixer.x_proj.weight")
+                .replace(".ssm_dt.", ".mixer.dt_proj.")
+                .replace(".ssm_d", ".mixer.D")
+                .replace(".ssm_out.weight", ".mixer.out_proj.weight"),
+        };
+        m1_hf.insert_raw(&mapped, *q, shape, bytes.clone());
+    }
+    let st_bytes = m1_hf.to_safetensors_bytes(&[("general.architecture", "mamba")]);
+    let st = SafeTensorsFile::from_bytes(&st_bytes).expect("parse Mamba-1 safetensors");
+
+    let mut m1 = Mamba2Recipe::new_mamba();
+    m1.num_layers = 1;
+    m1.hidden_dim = hidden;
+    m1.d_inner = d_inner;
+    m1.d_conv = d_conv;
+    m1.d_state = d_state;
+    m1.vocab_size = vocab;
+
+    let slot_floats = d_inner * (d_conv - 1) + d_inner * d_state;
+    let mut kv_g = vec![0.0_f32; RECURRENT_HEADER_FLOATS + 2 * slot_floats];
+    let mut logits_g = vec![0.0_f32; vocab];
+    {
+        let mut ctx = ExecutionContext::new(&[1_u32, 3, 6], 64, &mut logits_g, &mut kv_g).unwrap();
+        m1.prefill_step(&mut ctx, &m1_gguf).unwrap();
+    }
+    let mut kv_st = vec![0.0_f32; RECURRENT_HEADER_FLOATS + 2 * slot_floats];
+    let mut logits_st = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 6], 64, &mut logits_st, &mut kv_st).unwrap();
+        m1.prefill_step(&mut ctx, &st).unwrap();
+    }
+    assert_parity_slices(&logits_g, &logits_st);
+    assert_parity_slices(&kv_g, &kv_st);
+
+    // Mamba-1 sequential prefill vs batched prefill parity.
+    let mut kv_seq = vec![0.0_f32; RECURRENT_HEADER_FLOATS + 2 * slot_floats];
+    let mut logits_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [1_u32, 3, 6].iter().enumerate() {
+        let prompt_tok = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &prompt_tok,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        m1.prefill_step(&mut ctx, &m1_gguf).unwrap();
+    }
+    assert_parity_slices(&logits_g, &logits_seq);
+
+    // Mamba-2 `xBC` + `ssm_norm` + `A_log` sign check.
+    let m2_dims = Mamba2TestDims {
+        num_layers: 1,
+        hidden: 4,
+        d_inner: 8,
+        d_conv: 3,
+        d_state: 2,
+        n_heads: 2,
+        n_groups: 1,
+        vocab: 8,
+    };
+    let mut m2_w = build_mamba2_weights(m2_dims);
+    let xbc = m2_dims.d_inner + 2 * m2_dims.n_groups * m2_dims.d_state;
+    m2_w.fill_pattern(
+        "blk.0.ssm_conv1d.weight",
+        &[m2_dims.d_conv, xbc],
+        0.08,
+        0.01,
+    );
+    m2_w.insert_f32("blk.0.ssm_conv1d.bias", &[xbc], &vec![0.02_f32; xbc]);
+    m2_w.fill_ones("blk.0.ssm_norm.weight", m2_dims.d_inner);
+    m2_w.insert_f32("blk.0.ssm_a", &[m2_dims.n_heads], &[-a_log.exp(); 2]);
+
+    let mut m2 = Mamba2Recipe::new();
+    m2.num_layers = 1;
+    m2.hidden_dim = m2_dims.hidden;
+    m2.d_inner = m2_dims.d_inner;
+    m2.d_conv = m2_dims.d_conv;
+    m2.d_state = m2_dims.d_state;
+    m2.n_heads = m2_dims.n_heads;
+    m2.n_groups = m2_dims.n_groups;
+    m2.vocab_size = m2_dims.vocab;
+
+    let mut kv_m2 = vec![0.0_f32; RECURRENT_HEADER_FLOATS + 2 * 64];
+    let mut logits_m2 = vec![0.0_f32; m2_dims.vocab];
+    {
+        let mut ctx = ExecutionContext::new(&[0_u32, 2], 64, &mut logits_m2, &mut kv_m2).unwrap();
+        m2.prefill_step(&mut ctx, &m2_w).unwrap();
+    }
+    assert!(logits_m2.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn stage2_arc_cache_hits_and_prequantized_q8_gemv_gemm_parity() {
+    use crate::cache::model_cache_for;
+    use crate::weights::{PrequantizedInput, matmul_linear_batch_strict};
+    use std::sync::Arc;
+
+    let dims = HybridTestDims::compact(None);
+    let sched = vec![HybridLayerKind::GqaAttention { kv_layer_slot: 0 }];
+    let weights = build_hybrid_weights(&sched, dims);
+    let c1 = model_cache_for(&weights).expect("cache resolves");
+    let c2 = model_cache_for(&weights).expect("cache hits on repeated acquisition");
+    assert!(Arc::ptr_eq(&c1, &c2));
+
+    // Verify Q8_0 pre-quantized GEMV and batched `matmul_linear_batch_strict` match `matvec_any`.
+    let cols = 64_usize;
+    let rows = 8_usize;
+    let q8_row_bytes = 34_usize;
+    let blocks_per_row = cols / 32;
+    let mut q8_bytes = vec![0_u8; rows * blocks_per_row * q8_row_bytes];
+    for r in 0..rows {
+        for b in 0..blocks_per_row {
+            let off = (r * blocks_per_row + b) * q8_row_bytes;
+            // scale f16 = 0.25 (`0x3400`), alternating signed i8 payload.
+            q8_bytes[off..off + 2].copy_from_slice(&0x3400_u16.to_le_bytes());
+            for j in 0..32 {
+                #[expect(clippy::cast_possible_truncation)]
+                let val = (((r + j) % 7) as i8) - 3;
+                q8_bytes[off + 2 + j] = val.to_ne_bytes()[0];
+            }
+        }
+    }
+    let mut w = DeterministicWeights::new();
+    w.insert_raw(
+        "blk.0.test.weight",
+        QuantType::Q8_0,
+        &[rows, cols],
+        q8_bytes,
+    );
+    let view = w.tensor("blk.0.test.weight").unwrap();
+
+    let inp0: Vec<f32> = (0..cols)
+        .map(|i| f32::from(u8::try_from((i % 11) + 1).unwrap_or(1)) * 0.1)
+        .collect();
+    let inp1: Vec<f32> = (0..cols)
+        .map(|i| f32::from(u8::try_from((i % 9) + 2).unwrap_or(2)) * -0.05)
+        .collect();
+
+    let mut ref0 = vec![0.0_f32; rows];
+    let mut ref1 = vec![0.0_f32; rows];
+    matvec_any(&mut ref0, &view, &inp0).unwrap();
+    matvec_any(&mut ref1, &view, &inp1).unwrap();
+
+    let mut pq_out = vec![0.0_f32; rows];
+    let mut prequant = PrequantizedInput::default();
+    prequant.matvec(&mut pq_out, &view, &inp0).unwrap();
+    for (a, b) in ref0.iter().zip(pq_out.iter()) {
+        assert!((a - b).abs() < 1e-2, "prequant Q8_0 mismatch: {a} vs {b}");
+    }
+
+    let mut batch_in = Vec::with_capacity(2 * cols);
+    batch_in.extend_from_slice(&inp0);
+    batch_in.extend_from_slice(&inp1);
+    let mut batch_out = vec![0.0_f32; 2 * rows];
+    matmul_linear_batch_strict(
+        &w,
+        &["blk.0.test.weight"],
+        &batch_in,
+        2,
+        cols,
+        rows,
+        &mut batch_out,
+    )
+    .unwrap();
+    for (a, b) in ref0.iter().chain(ref1.iter()).zip(batch_out.iter()) {
+        assert!(
+            (a - b).abs() < 1e-2,
+            "batched GEMM Q8_0 mismatch: {a} vs {b}"
+        );
+    }
 }
