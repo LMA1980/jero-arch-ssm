@@ -9,9 +9,9 @@ use crate::cache::{
     model_cache_for,
 };
 use crate::dense::{
-    DenseAttnLayerSpec, DenseScratch, even_head_dim, finalize_scaled_logits, rmsnorm_standard,
-    run_decode_with, run_dense_attention_prefill_scaled, run_dense_attention_sublayer_scaled,
-    run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
+    DenseAttnLayerSpec, DenseScratch, even_head_dim, finalize_scaled_logits_with_prequant,
+    rmsnorm_standard, run_decode_with, run_dense_attention_prefill_scaled,
+    run_dense_attention_sublayer_scaled, run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
 };
 use crate::weights::{
     add_bias_if_present_strict, add_optional_bias_batch, embed_token_into, has_any_tensor,
@@ -101,19 +101,25 @@ impl GraniteRecipe {
         layer: usize,
     ) -> CachedLayerFlags {
         cached_layer_flags_with(cache, layer, || {
-            let qb_g = format!("blk.{layer}.attn_q.bias");
-            let kb_g = format!("blk.{layer}.attn_k.bias");
-            let vb_g = format!("blk.{layer}.attn_v.bias");
-            let qb_h = format!("model.layers.{layer}.self_attn.q_proj.bias");
-            let kb_h = format!("model.layers.{layer}.self_attn.k_proj.bias");
-            let vb_h = format!("model.layers.{layer}.self_attn.v_proj.bias");
-            let db_g = format!("blk.{layer}.ffn_down.bias");
-            let db_h = format!("model.layers.{layer}.mlp.down_proj.bias");
-            CachedLayerFlags {
-                use_qk_norm: false,
-                use_qkv_bias: has_any_tensor(weights, &[&qb_g, &kb_g, &vb_g, &qb_h, &kb_h, &vb_h]),
-                has_ffn_down_bias: has_any_tensor(weights, &[&db_g, &db_h]),
-            }
+            CachedLayerFlags::default()
+                .with_qkv_bias(has_any_tensor(
+                    weights,
+                    &[
+                        &format!("blk.{layer}.attn_q.bias"),
+                        &format!("blk.{layer}.attn_k.bias"),
+                        &format!("blk.{layer}.attn_v.bias"),
+                        &format!("model.layers.{layer}.self_attn.q_proj.bias"),
+                        &format!("model.layers.{layer}.self_attn.k_proj.bias"),
+                        &format!("model.layers.{layer}.self_attn.v_proj.bias"),
+                    ],
+                ))
+                .with_ffn_down_bias(has_any_tensor(
+                    weights,
+                    &[
+                        &format!("blk.{layer}.ffn_down.bias"),
+                        &format!("model.layers.{layer}.mlp.down_proj.bias"),
+                    ],
+                ))
         })
     }
 
@@ -147,8 +153,8 @@ impl GraniteRecipe {
             rope_theta: self.rope_theta,
             rope_type: self.rope_type,
             use_rope: true,
-            use_qkv_bias: false,
-            use_qk_norm: false,
+            layer_flags: CachedLayerFlags::default(),
+            sliding_window: None,
         };
 
         let mut hidden = vec![0.0_f32; hidden_dim];
@@ -164,7 +170,7 @@ impl GraniteRecipe {
         for layer in 0..num_layers {
             let flags = Self::layer_flags(cache, weights, layer);
             let mut layer_spec = base_spec;
-            layer_spec.use_qkv_bias = flags.use_qkv_bias;
+            layer_spec.layer_flags = flags;
             let layer_kv = if layer_stride > 0 && (layer + 1) * layer_stride <= kv_cache.len() {
                 &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride]
             } else {
@@ -197,7 +203,7 @@ impl GraniteRecipe {
                 weights,
                 scratch,
             )?;
-            if flags.has_ffn_down_bias {
+            if flags.has_ffn_down_bias() {
                 let down_b_g = format!("blk.{layer}.ffn_down.bias");
                 let down_b_hf = format!("model.layers.{layer}.mlp.down_proj.bias");
                 add_bias_if_present_strict(
@@ -213,7 +219,7 @@ impl GraniteRecipe {
         }
 
         if !logits.is_empty() {
-            finalize_scaled_logits(
+            finalize_scaled_logits_with_prequant(
                 cache,
                 &hidden,
                 self.rms_eps,
@@ -222,6 +228,7 @@ impl GraniteRecipe {
                 logits,
                 weights,
                 &mut scratch.norm_hidden,
+                &mut scratch.prequant,
             )?;
         }
         Ok(())
@@ -321,8 +328,8 @@ impl GraniteRecipe {
             rope_theta: self.rope_theta,
             rope_type: self.rope_type,
             use_rope: true,
-            use_qkv_bias: false,
-            use_qk_norm: false,
+            layer_flags: CachedLayerFlags::default(),
+            sliding_window: None,
         };
 
         let compute_logits = ctx.compute_logits();
@@ -333,7 +340,7 @@ impl GraniteRecipe {
         for layer in 0..num_layers {
             let flags = Self::layer_flags(cache, weights, layer);
             let mut layer_spec = base_spec;
-            layer_spec.use_qkv_bias = flags.use_qkv_bias;
+            layer_spec.layer_flags = flags;
             let kv_slice = ctx.kv_cache_mut();
             let layer_kv = if layer_stride > 0 && (layer + 1) * layer_stride <= kv_slice.len() {
                 &mut kv_slice[layer * layer_stride..(layer + 1) * layer_stride]
@@ -377,7 +384,7 @@ impl GraniteRecipe {
                 weights,
                 &mut scratch,
             )?;
-            if flags.has_ffn_down_bias {
+            if flags.has_ffn_down_bias() {
                 let down_b_g = format!("blk.{layer}.ffn_down.bias");
                 let down_b_hf = format!("model.layers.{layer}.mlp.down_proj.bias");
                 add_optional_bias_batch(
@@ -397,7 +404,7 @@ impl GraniteRecipe {
         if compute_logits && logits_len > 0 {
             let mut final_logits = vec![0.0_f32; logits_len];
             let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
-            finalize_scaled_logits(
+            finalize_scaled_logits_with_prequant(
                 cache,
                 last_hidden,
                 self.rms_eps,
@@ -406,6 +413,7 @@ impl GraniteRecipe {
                 &mut final_logits,
                 weights,
                 &mut scratch.norm_hidden[..hidden_dim],
+                &mut scratch.prequant,
             )?;
             ctx.logits_mut().copy_from_slice(&final_logits);
         }

@@ -8,11 +8,13 @@ use jero_core::{
 };
 
 use crate::arena::RECURRENT_HEADER_FLOATS;
-use crate::weights::matvec_any;
+use crate::dense::select_top_k_experts_sigmoid;
+use crate::weights::{PrequantizedInput, matvec_any};
 use crate::{
     CRATE_LICENSE, CRATE_NAME, GraniteRecipe, HybridLayerKind, HybridSsmTransformerRecipe,
-    KV_BLOCK_SIZE, Lfm2MoeRecipe, Mamba2Recipe, Rwkv7Recipe, count_hybrid_schedule_layers,
-    crate_description, estimate_hybrid_recurrent_bytes_per_layer, estimate_hybrid_ssm_arena_bytes,
+    KV_BLOCK_SIZE, Lfm2MoeRecipe, Lfm2Recipe, Lfm3Recipe, Mamba2Recipe, NemotronHLayerKind,
+    NemotronHRecipe, Rwkv7Recipe, count_hybrid_schedule_layers, crate_description,
+    estimate_hybrid_recurrent_bytes_per_layer, estimate_hybrid_ssm_arena_bytes,
     hybrid_recurrent_slot_floats, inspect_ping_pong_header, lfm2_shortconv_step,
     resolve_hybrid_layer_schedule, resolve_hybrid_layer_schedule_for_metadata,
     resolve_hybrid_layer_schedule_with_metadata, select_top_k_experts,
@@ -2185,4 +2187,760 @@ fn bug35_rwkv7_canonical_gguf_time_mix_receptance_key_value_aliases() {
         recipe.decode_step(&mut ctx, &gguf).unwrap();
     }
     assert!(logits_dec.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn m11_lfm2_prefers_ffn_gate_shape_over_raw_feed_forward_length() {
+    // Regression for lfm2.5-thinking where `lfm2.feed_forward_length` is 12288 while
+    // `blk.0.ffn_gate.weight` has GGUF shape `[2048, 8192]`.
+    let (emb, ffn, raw_ffn) = if cfg!(miri) {
+        (256_usize, 384_usize, 512_u32)
+    } else {
+        (2048_usize, 8192_usize, 12288_u32)
+    };
+    let kvs_2048 = [
+        ("lfm2.block_count", GgufValue::Uint32(1)),
+        (
+            "lfm2.embedding_length",
+            GgufValue::Uint32(u32::try_from(emb).unwrap()),
+        ),
+        ("lfm2.feed_forward_length", GgufValue::Uint32(raw_ffn)),
+        ("lfm2.attention.head_count", GgufValue::Uint32(32)),
+        ("lfm2.attention.head_count_kv", GgufValue::Uint32(8)),
+        ("lfm2.context_length", GgufValue::Uint32(64)),
+    ];
+    let gate_shape = [emb, ffn];
+    let specs_2048 = [("blk.0.ffn_gate.weight", QuantType::IQ2_XXS, &gate_shape[..])];
+    let bytes_2048 = create_synthetic_gguf_v3_with_kvs("lfm2", 64, &kvs_2048, &specs_2048);
+    let gguf_2048 = GgufFile::parse(&bytes_2048).expect("parse lfm2.5-thinking metadata gguf");
+    assert_eq!(Lfm2Recipe::from_metadata(gguf_2048.metadata()).ffn_dim, ffn);
+    assert_eq!(
+        Lfm2Recipe::from_gguf(&gguf_2048)
+            .expect("from_gguf")
+            .ffn_dim,
+        ffn
+    );
+
+    // Compact forward verification (hidden=4, ffn_dim=8 vs stale metadata 12288).
+    let schedule = vec![
+        HybridLayerKind::Lfm2ShortConv {
+            recurrent_layer_slot: 0,
+        },
+        HybridLayerKind::GqaAttention { kv_layer_slot: 0 },
+    ];
+    let dims = HybridTestDims::compact(None);
+    let weights = build_hybrid_weights(&schedule, dims);
+    let gguf_bytes = weights.to_populated_gguf_bytes(
+        "lfm2",
+        &[
+            ("lfm2.block_count", GgufValue::Uint32(2)),
+            (
+                "lfm2.embedding_length",
+                GgufValue::Uint32(u32::try_from(dims.hidden).unwrap()),
+            ),
+            ("lfm2.feed_forward_length", GgufValue::Uint32(12288)),
+            ("lfm2.attention.head_count", GgufValue::Uint32(2)),
+            (
+                "lfm2.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(vec![0, 1])),
+            ),
+            ("lfm2.shortconv.l_cache", GgufValue::Uint32(3)),
+            ("lfm2.context_length", GgufValue::Uint32(64)),
+        ],
+    );
+    let gguf = GgufFile::parse(&gguf_bytes).expect("parse compact lfm2 gguf");
+    let recipe = Lfm2Recipe::from_gguf(&gguf).expect("hydrate lfm2 recipe");
+    assert_eq!(recipe.ffn_dim, dims.ffn_dim);
+    let mut kv = vec![0.0_f32; 512];
+    let mut logits = vec![0.0_f32; dims.vocab];
+    let mut ctx = ExecutionContext::new(&[1_u32, 2], 64, &mut logits, &mut kv).unwrap();
+    recipe.prefill_step(&mut ctx, &gguf).unwrap();
+    ctx.prepare_decode(3).unwrap();
+    recipe.decode_step(&mut ctx, &gguf).unwrap();
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests LFM3 routing, ShortConv, Q/K norm, SWA, sigmoid attn_gate, sandwich post-norms, and MoE parity"
+)]
+fn m11_lfm3_routing_gated_swa_sandwich_norms_and_moe_forward_parity() {
+    let hidden = 8_usize;
+    let ffn_dim = 12_usize;
+    let n_heads_q = 4_usize;
+    let n_heads_kv = 2_usize;
+    let head_dim = 2_usize;
+    let q_dim = n_heads_q * head_dim;
+    let kv_dim = n_heads_kv * head_dim;
+    let l_cache = 3_usize;
+    let vocab = 8_usize;
+    let n_experts = 4_usize;
+    let top_k = 2_usize;
+    let exp_ffn = 6_usize;
+
+    let mut w = DeterministicWeights::new();
+    w.fill_pattern("token_embd.weight", &[hidden, vocab], 0.15, 0.02);
+    w.fill_ones("output_norm.weight", hidden);
+    w.fill_pattern("output.weight", &[hidden, vocab], 0.1, 0.015);
+
+    // Layer 0: ShortConv + post_attention_norm + post_ffw_norm + dense SwiGLU
+    w.fill_ones("blk.0.attn_norm.weight", hidden);
+    w.fill_pattern(
+        "blk.0.shortconv.in_proj.weight",
+        &[hidden, 3 * hidden],
+        0.04,
+        0.01,
+    );
+    w.fill_pattern(
+        "blk.0.shortconv.conv.weight",
+        &[l_cache, hidden],
+        0.12,
+        0.01,
+    );
+    w.fill_pattern(
+        "blk.0.shortconv.out_proj.weight",
+        &[hidden, hidden],
+        0.05,
+        0.01,
+    );
+    w.fill_ones("blk.0.post_attention_norm.weight", hidden);
+    w.fill_ones("blk.0.ffn_norm.weight", hidden);
+    w.fill_pattern("blk.0.ffn_gate.weight", &[hidden, ffn_dim], 0.03, 0.01);
+    w.fill_pattern("blk.0.ffn_up.weight", &[hidden, ffn_dim], 0.04, 0.01);
+    w.fill_pattern("blk.0.ffn_down.weight", &[ffn_dim, hidden], 0.05, 0.01);
+    w.fill_ones("blk.0.post_ffw_norm.weight", hidden);
+
+    // Layer 1: SWA GQA + Q/K norm + per-head sigmoid attn_gate + post norms + MoE (exp_probs_b)
+    w.fill_ones("blk.1.attn_norm.weight", hidden);
+    w.fill_pattern("blk.1.attn_q.weight", &[hidden, q_dim], 0.05, 0.01);
+    w.fill_pattern("blk.1.attn_k.weight", &[hidden, kv_dim], 0.04, 0.01);
+    w.fill_pattern("blk.1.attn_v.weight", &[hidden, kv_dim], 0.03, 0.01);
+    w.fill_ones("blk.1.attn_q_norm.weight", head_dim);
+    w.fill_ones("blk.1.attn_k_norm.weight", head_dim);
+    w.fill_pattern("blk.1.attn_gate.weight", &[hidden, n_heads_q], 0.06, 0.02);
+    w.fill_pattern("blk.1.attn_output.weight", &[q_dim, hidden], 0.05, 0.01);
+    w.fill_ones("blk.1.post_attention_norm.weight", hidden);
+    w.fill_ones("blk.1.ffn_norm.weight", hidden);
+    w.fill_pattern(
+        "blk.1.ffn_gate_inp.weight",
+        &[hidden, n_experts],
+        0.08,
+        0.02,
+    );
+    w.insert_f32(
+        "blk.1.exp_probs_b.bias",
+        &[n_experts],
+        &[0.1, -0.1, 0.05, -0.05],
+    );
+    w.fill_pattern(
+        "blk.1.ffn_gate_exps.weight",
+        &[hidden, exp_ffn, n_experts],
+        0.03,
+        0.01,
+    );
+    w.fill_pattern(
+        "blk.1.ffn_up_exps.weight",
+        &[hidden, exp_ffn, n_experts],
+        0.04,
+        0.01,
+    );
+    w.fill_pattern(
+        "blk.1.ffn_down_exps.weight",
+        &[exp_ffn, hidden, n_experts],
+        0.05,
+        0.01,
+    );
+    w.fill_ones("blk.1.post_ffw_norm.weight", hidden);
+
+    // Layer 2: Full GQA + rope_freqs + Q/K norm + attn_gate + dense SwiGLU
+    w.fill_ones("blk.2.attn_norm.weight", hidden);
+    w.fill_pattern("blk.2.attn_q.weight", &[hidden, q_dim], 0.04, 0.01);
+    w.fill_pattern("blk.2.attn_k.weight", &[hidden, kv_dim], 0.05, 0.01);
+    w.fill_pattern("blk.2.attn_v.weight", &[hidden, kv_dim], 0.03, 0.01);
+    w.fill_ones("blk.2.attn_q_norm.weight", head_dim);
+    w.fill_ones("blk.2.attn_k_norm.weight", head_dim);
+    w.fill_pattern("blk.2.attn_gate.weight", &[hidden, n_heads_q], 0.05, 0.015);
+    w.fill_pattern("blk.2.attn_output.weight", &[q_dim, hidden], 0.04, 0.01);
+    w.fill_ones("blk.2.rope_freqs.weight", head_dim / 2);
+    w.fill_ones("blk.2.post_attention_norm.weight", hidden);
+    w.fill_ones("blk.2.ffn_norm.weight", hidden);
+    w.fill_pattern("blk.2.ffn_gate.weight", &[hidden, ffn_dim], 0.04, 0.01);
+    w.fill_pattern("blk.2.ffn_up.weight", &[hidden, ffn_dim], 0.03, 0.01);
+    w.fill_pattern("blk.2.ffn_down.weight", &[ffn_dim, hidden], 0.05, 0.01);
+    w.fill_ones("blk.2.post_ffw_norm.weight", hidden);
+
+    let gguf_bytes = w.to_populated_gguf_bytes(
+        "lfm3",
+        &[
+            ("lfm3.block_count", GgufValue::Uint32(3)),
+            (
+                "lfm3.embedding_length",
+                GgufValue::Uint32(u32::try_from(hidden).unwrap()),
+            ),
+            ("lfm3.feed_forward_length", GgufValue::Uint32(9999)),
+            (
+                "lfm3.attention.head_count",
+                GgufValue::Uint32(u32::try_from(n_heads_q).unwrap()),
+            ),
+            (
+                "lfm3.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(vec![0, 2, 2])),
+            ),
+            (
+                "lfm3.attention.key_length",
+                GgufValue::Uint32(u32::try_from(head_dim).unwrap()),
+            ),
+            (
+                "lfm3.attention.sliding_window_pattern",
+                GgufValue::Array(GgufArray::Bool(vec![false, true, false])),
+            ),
+            ("lfm3.attention.sliding_window", GgufValue::Uint32(2)),
+            ("lfm3.rope.freq_base", GgufValue::Float32(1_000_000.0)),
+            ("lfm3.rope.freq_base_swa", GgufValue::Float32(10_000.0)),
+            (
+                "lfm3.shortconv.l_cache",
+                GgufValue::Uint32(u32::try_from(l_cache).unwrap()),
+            ),
+            (
+                "lfm3.expert_count",
+                GgufValue::Uint32(u32::try_from(n_experts).unwrap()),
+            ),
+            (
+                "lfm3.expert_used_count",
+                GgufValue::Uint32(u32::try_from(top_k).unwrap()),
+            ),
+            (
+                "lfm3.expert_feed_forward_length",
+                GgufValue::Uint32(u32::try_from(exp_ffn).unwrap()),
+            ),
+            ("lfm3.leading_dense_block_count", GgufValue::Uint32(1)),
+            ("lfm3.context_length", GgufValue::Uint32(64)),
+        ],
+    );
+    let gguf = GgufFile::parse(&gguf_bytes).expect("parse lfm3 gguf");
+    let recipe = Lfm3Recipe::from_gguf(&gguf).expect("hydrate lfm3 recipe");
+    assert_eq!(recipe.architecture_id(), "lfm3");
+    assert_eq!(recipe.base.ffn_dim, ffn_dim);
+    assert_eq!(recipe.sliding_window, 2);
+    assert_eq!(recipe.rope_theta_swa, Some(10_000.0));
+    assert_eq!(recipe.swa_layers, vec![false, true, false]);
+    assert_eq!(
+        recipe.base.layer_schedule,
+        vec![
+            HybridLayerKind::Lfm2ShortConv {
+                recurrent_layer_slot: 0
+            },
+            HybridLayerKind::GqaAttention { kv_layer_slot: 0 },
+            HybridLayerKind::GqaAttention { kv_layer_slot: 1 },
+        ]
+    );
+
+    // Metadata-only `head_count_kv[i] == 0` routing without tensors.
+    let meta_only_bytes = create_synthetic_gguf_v3_with_kvs(
+        "lfm3",
+        64,
+        &[
+            ("lfm3.block_count", GgufValue::Uint32(3)),
+            ("lfm3.embedding_length", GgufValue::Uint32(8)),
+            ("lfm3.attention.head_count", GgufValue::Uint32(4)),
+            (
+                "lfm3.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(vec![0, 2, 0])),
+            ),
+        ],
+        &[],
+    );
+    let meta_only = GgufFile::parse(&meta_only_bytes).unwrap();
+    let meta_recipe = Lfm3Recipe::from_metadata(meta_only.metadata());
+    assert_eq!(
+        meta_recipe.base.layer_schedule,
+        vec![
+            HybridLayerKind::Lfm2ShortConv {
+                recurrent_layer_slot: 0
+            },
+            HybridLayerKind::GqaAttention { kv_layer_slot: 0 },
+            HybridLayerKind::Lfm2ShortConv {
+                recurrent_layer_slot: 1
+            },
+        ]
+    );
+
+    // Batched 4-token prefill vs sequential 1-token prefill parity (exercises SWA window=2).
+    let mut kv_batched = vec![0.0_f32; 2048];
+    let mut logits_batched = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[1_u32, 3, 5, 2], 64, &mut logits_batched, &mut kv_batched)
+                .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf).unwrap();
+        assert_eq!(ctx.position(), 4);
+    }
+    assert!(logits_batched.iter().all(|v| v.is_finite()));
+
+    let mut kv_seq = vec![0.0_f32; 2048];
+    let mut logits_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [1_u32, 3, 5, 2].iter().enumerate() {
+        let tok_slice = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &tok_slice,
+            64,
+            pos,
+            pos == 3,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf).unwrap();
+    }
+    assert_parity_slices(&logits_batched, &logits_seq);
+
+    let mut logits_dec = vec![0.0_f32; vocab];
+    let mut ctx_dec =
+        ExecutionContext::new_prefill_chunk(&[4_u32], 64, 4, true, &mut logits_dec, &mut kv_seq)
+            .unwrap();
+    ctx_dec.prepare_decode(4).unwrap();
+    recipe.decode_step(&mut ctx_dec, &gguf).unwrap();
+    assert!(logits_dec.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests Nemotron-H heterogeneous Mamba2+NoPE GQA+ReLU^2/SwiGLU MLP and Nemotron-H MoE forward parity"
+)]
+fn m11_nemotron_h_and_nemotron_3_5_lightning_moe_routing_and_forward() {
+    let hidden = 8_usize;
+    let d_inner = 8_usize;
+    let d_conv = 2_usize;
+    let d_state = 2_usize;
+    let ssm_heads = 2_usize;
+    let n_groups = 1_usize;
+    let n_heads_q = 4_usize;
+    let n_heads_kv = 2_usize;
+    let head_dim = 2_usize;
+    let q_dim = n_heads_q * head_dim;
+    let kv_dim = n_heads_kv * head_dim;
+    let ffn_dim = 12_usize;
+    let vocab = 8_usize;
+
+    // 1) Dense Nemotron-H: [Mamba-2, NoPE GQA, ReLU^2 MLP, SwiGLU MLP]
+    let mut w_dense = DeterministicWeights::new();
+    w_dense.fill_pattern("token_embd.weight", &[hidden, vocab], 0.15, 0.02);
+    w_dense.fill_ones("output_norm.weight", hidden);
+    w_dense.fill_pattern("output.weight", &[hidden, vocab], 0.1, 0.015);
+
+    // Layer 0: Mamba-2
+    let proj_dim = 2 * d_inner + 2 * n_groups * d_state + ssm_heads;
+    let xbc_ch = d_inner + 2 * n_groups * d_state;
+    w_dense.fill_ones("blk.0.attn_norm.weight", hidden);
+    w_dense.fill_pattern("blk.0.ssm_in.weight", &[hidden, proj_dim], 0.04, 0.01);
+    w_dense.fill_pattern("blk.0.ssm_conv1d.weight", &[d_conv, xbc_ch], 0.1, 0.01);
+    w_dense.insert_f32("blk.0.ssm_dt.bias", &[ssm_heads], &vec![0.1; ssm_heads]);
+    w_dense.insert_f32("blk.0.ssm_a", &[ssm_heads], &vec![-0.4; ssm_heads]);
+    w_dense.insert_f32("blk.0.ssm_d", &[ssm_heads], &vec![0.75; ssm_heads]);
+    w_dense.fill_ones("blk.0.ssm_norm.weight", d_inner);
+    w_dense.fill_pattern("blk.0.ssm_out.weight", &[d_inner, hidden], 0.05, 0.01);
+
+    // Layer 1: NoPE GQA with Q/K/V/O biases
+    w_dense.fill_ones("blk.1.attn_norm.weight", hidden);
+    w_dense.fill_pattern("blk.1.attn_q.weight", &[hidden, q_dim], 0.05, 0.01);
+    w_dense.fill_pattern("blk.1.attn_k.weight", &[hidden, kv_dim], 0.04, 0.01);
+    w_dense.fill_pattern("blk.1.attn_v.weight", &[hidden, kv_dim], 0.03, 0.01);
+    w_dense.fill_pattern("blk.1.attn_output.weight", &[q_dim, hidden], 0.05, 0.01);
+    w_dense.insert_f32("blk.1.attn_output.bias", &[hidden], &vec![0.01; hidden]);
+
+    // Layer 2: Dense ReLU^2 MLP (no ffn_gate)
+    w_dense.fill_ones("blk.2.attn_norm.weight", hidden);
+    w_dense.fill_pattern("blk.2.ffn_up.weight", &[hidden, ffn_dim], 0.04, 0.01);
+    w_dense.insert_f32("blk.2.ffn_up.bias", &[ffn_dim], &vec![0.02; ffn_dim]);
+    w_dense.fill_pattern("blk.2.ffn_down.weight", &[ffn_dim, hidden], 0.03, 0.01);
+    w_dense.insert_f32("blk.2.ffn_down.bias", &[hidden], &vec![-0.01; hidden]);
+
+    // Layer 3: Dense SwiGLU MLP (has ffn_gate)
+    w_dense.fill_ones("blk.3.attn_norm.weight", hidden);
+    w_dense.fill_pattern("blk.3.ffn_gate.weight", &[hidden, ffn_dim], 0.03, 0.01);
+    w_dense.fill_pattern("blk.3.ffn_up.weight", &[hidden, ffn_dim], 0.04, 0.01);
+    w_dense.fill_pattern("blk.3.ffn_down.weight", &[ffn_dim, hidden], 0.05, 0.01);
+
+    let dense_bytes = w_dense.to_populated_gguf_bytes(
+        "nemotron_h",
+        &[
+            ("nemotron_h.block_count", GgufValue::Uint32(4)),
+            (
+                "nemotron_h.embedding_length",
+                GgufValue::Uint32(u32::try_from(hidden).unwrap()),
+            ),
+            (
+                "nemotron_h.feed_forward_length",
+                GgufValue::Uint32(u32::try_from(ffn_dim).unwrap()),
+            ),
+            (
+                "nemotron_h.attention.head_count",
+                GgufValue::Uint32(u32::try_from(n_heads_q).unwrap()),
+            ),
+            (
+                "nemotron_h.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(vec![0, 2, 0, 0])),
+            ),
+            (
+                "nemotron_h.attention.key_length",
+                GgufValue::Uint32(u32::try_from(head_dim).unwrap()),
+            ),
+            (
+                "nemotron_h.ssm.inner_size",
+                GgufValue::Uint32(u32::try_from(d_inner).unwrap()),
+            ),
+            (
+                "nemotron_h.ssm.conv_kernel",
+                GgufValue::Uint32(u32::try_from(d_conv).unwrap()),
+            ),
+            (
+                "nemotron_h.ssm.state_size",
+                GgufValue::Uint32(u32::try_from(d_state).unwrap()),
+            ),
+            (
+                "nemotron_h.ssm.time_step_rank",
+                GgufValue::Uint32(u32::try_from(ssm_heads).unwrap()),
+            ),
+            (
+                "nemotron_h.ssm.group_count",
+                GgufValue::Uint32(u32::try_from(n_groups).unwrap()),
+            ),
+            ("nemotron_h.context_length", GgufValue::Uint32(64)),
+        ],
+    );
+    let gguf_dense = GgufFile::parse(&dense_bytes).expect("parse nemotron_h gguf");
+    let recipe_dense = NemotronHRecipe::from_gguf(&gguf_dense).expect("hydrate nemotron_h");
+    assert_eq!(recipe_dense.architecture_id(), "nemotron_h");
+    assert_eq!(
+        recipe_dense.layer_schedule,
+        vec![
+            NemotronHLayerKind::Mamba2Ssd {
+                recurrent_layer_slot: 0
+            },
+            NemotronHLayerKind::NopeGqaAttention { kv_layer_slot: 0 },
+            NemotronHLayerKind::DenseMlp,
+            NemotronHLayerKind::DenseMlp,
+        ]
+    );
+
+    let mut kv_dense_batch = vec![0.0_f32; 2048];
+    let mut logits_dense_batch = vec![0.0_f32; vocab];
+    {
+        let mut ctx = ExecutionContext::new(
+            &[1_u32, 3, 5],
+            64,
+            &mut logits_dense_batch,
+            &mut kv_dense_batch,
+        )
+        .unwrap();
+        recipe_dense.prefill_step(&mut ctx, &gguf_dense).unwrap();
+        assert_eq!(ctx.position(), 3);
+    }
+    let mut kv_dense_seq = vec![0.0_f32; 2048];
+    let mut logits_dense_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [1_u32, 3, 5].iter().enumerate() {
+        let tok_slice = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &tok_slice,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_dense_seq,
+            &mut kv_dense_seq,
+        )
+        .unwrap();
+        recipe_dense.prefill_step(&mut ctx, &gguf_dense).unwrap();
+    }
+    assert_parity_slices(&logits_dense_batch, &logits_dense_seq);
+
+    // 2) Nemotron-3.5-Lightning-30B-A3B (`nemotron_h_moe`) with latent projections + ReLU^2 MoE + shared experts + routed_scaling_factor
+    let n_experts = 4_usize;
+    let top_k = 2_usize;
+    let latent_dim = 4_usize;
+    let exp_ffn = 6_usize;
+    let shexp_ffn = 8_usize;
+
+    let mut w_moe = DeterministicWeights::new();
+    w_moe.fill_pattern("token_embd.weight", &[hidden, vocab], 0.15, 0.02);
+    w_moe.fill_ones("output_norm.weight", hidden);
+    w_moe.fill_pattern("output.weight", &[hidden, vocab], 0.1, 0.015);
+    // Layer 0: Mamba-2
+    w_moe.fill_ones("blk.0.attn_norm.weight", hidden);
+    w_moe.fill_pattern("blk.0.ssm_in.weight", &[hidden, proj_dim], 0.04, 0.01);
+    w_moe.fill_pattern("blk.0.ssm_conv1d.weight", &[d_conv, xbc_ch], 0.1, 0.01);
+    w_moe.insert_f32("blk.0.ssm_dt.bias", &[ssm_heads], &vec![0.1; ssm_heads]);
+    w_moe.insert_f32("blk.0.ssm_a", &[ssm_heads], &vec![-0.4; ssm_heads]);
+    w_moe.insert_f32("blk.0.ssm_d", &[ssm_heads], &vec![0.75; ssm_heads]);
+    w_moe.fill_ones("blk.0.ssm_norm.weight", d_inner);
+    w_moe.fill_pattern("blk.0.ssm_out.weight", &[d_inner, hidden], 0.05, 0.01);
+    // Layer 1: NoPE GQA
+    w_moe.fill_ones("blk.1.attn_norm.weight", hidden);
+    w_moe.fill_pattern("blk.1.attn_q.weight", &[hidden, q_dim], 0.05, 0.01);
+    w_moe.fill_pattern("blk.1.attn_k.weight", &[hidden, kv_dim], 0.04, 0.01);
+    w_moe.fill_pattern("blk.1.attn_v.weight", &[hidden, kv_dim], 0.03, 0.01);
+    w_moe.fill_pattern("blk.1.attn_output.weight", &[q_dim, hidden], 0.05, 0.01);
+    // Layer 2: Nemotron-H MoE (ReLU^2 routed experts with latent down/up + SwiGLU shared expert)
+    w_moe.fill_ones("blk.2.attn_norm.weight", hidden);
+    w_moe.fill_pattern(
+        "blk.2.ffn_gate_inp.weight",
+        &[hidden, n_experts],
+        0.07,
+        0.02,
+    );
+    w_moe.insert_f32(
+        "blk.2.exp_probs_b.bias",
+        &[n_experts],
+        &[0.2, -0.2, 0.1, -0.1],
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_latent_down.weight",
+        &[hidden, latent_dim],
+        0.06,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_latent_up.weight",
+        &[latent_dim, hidden],
+        0.05,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_up_exps.weight",
+        &[latent_dim, exp_ffn, n_experts],
+        0.04,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_down_exps.weight",
+        &[exp_ffn, latent_dim, n_experts],
+        0.05,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_up_shexp.weight",
+        &[hidden, shexp_ffn],
+        0.04,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_gate_shexp.weight",
+        &[hidden, shexp_ffn],
+        0.03,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.2.ffn_down_shexp.weight",
+        &[shexp_ffn, hidden],
+        0.05,
+        0.01,
+    );
+
+    let moe_bytes = w_moe.to_populated_gguf_bytes(
+        "nemotron_h_moe",
+        &[
+            ("nemotron_h_moe.block_count", GgufValue::Uint32(3)),
+            (
+                "nemotron_h_moe.embedding_length",
+                GgufValue::Uint32(u32::try_from(hidden).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.attention.head_count",
+                GgufValue::Uint32(u32::try_from(n_heads_q).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(vec![0, 2, 0])),
+            ),
+            (
+                "nemotron_h_moe.attention.key_length",
+                GgufValue::Uint32(u32::try_from(head_dim).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.ssm.inner_size",
+                GgufValue::Uint32(u32::try_from(d_inner).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.ssm.conv_kernel",
+                GgufValue::Uint32(u32::try_from(d_conv).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.ssm.state_size",
+                GgufValue::Uint32(u32::try_from(d_state).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.ssm.time_step_rank",
+                GgufValue::Uint32(u32::try_from(ssm_heads).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.ssm.group_count",
+                GgufValue::Uint32(u32::try_from(n_groups).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_count",
+                GgufValue::Uint32(u32::try_from(n_experts).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_used_count",
+                GgufValue::Uint32(u32::try_from(top_k).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_feed_forward_length",
+                GgufValue::Uint32(u32::try_from(exp_ffn).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_shared_feed_forward_length",
+                GgufValue::Uint32(u32::try_from(shexp_ffn).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.moe_latent_size",
+                GgufValue::Uint32(u32::try_from(latent_dim).unwrap()),
+            ),
+            ("nemotron_h_moe.expert_weights_norm", GgufValue::Bool(true)),
+            (
+                "nemotron_h_moe.expert_weights_scale",
+                GgufValue::Float32(2.5),
+            ),
+            ("nemotron_h_moe.context_length", GgufValue::Uint32(64)),
+        ],
+    );
+    let gguf_moe = GgufFile::parse(&moe_bytes).expect("parse nemotron_h_moe gguf");
+    let recipe_moe = NemotronHRecipe::from_gguf(&gguf_moe).expect("hydrate nemotron_h_moe");
+    assert_eq!(recipe_moe.architecture_id(), "nemotron_h_moe");
+    assert_eq!(recipe_moe.moe_latent_size, Some(latent_dim));
+    assert!((recipe_moe.routed_scaling_factor - 2.5).abs() < 1e-6);
+    assert_eq!(
+        recipe_moe.layer_schedule,
+        vec![
+            NemotronHLayerKind::Mamba2Ssd {
+                recurrent_layer_slot: 0
+            },
+            NemotronHLayerKind::NopeGqaAttention { kv_layer_slot: 0 },
+            NemotronHLayerKind::MoeFfn,
+        ]
+    );
+
+    let mut kv_moe_batch = vec![0.0_f32; 2048];
+    let mut logits_moe_batch = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[0_u32, 2, 4], 64, &mut logits_moe_batch, &mut kv_moe_batch)
+                .unwrap();
+        recipe_moe.prefill_step(&mut ctx, &gguf_moe).unwrap();
+    }
+    let mut kv_moe_seq = vec![0.0_f32; 2048];
+    let mut logits_moe_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [0_u32, 2, 4].iter().enumerate() {
+        let tok_slice = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &tok_slice,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_moe_seq,
+            &mut kv_moe_seq,
+        )
+        .unwrap();
+        recipe_moe.prefill_step(&mut ctx, &gguf_moe).unwrap();
+    }
+    assert_parity_slices(&logits_moe_batch, &logits_moe_seq);
+
+    let mut logits_dec = vec![0.0_f32; vocab];
+    let mut ctx_dec = ExecutionContext::new_prefill_chunk(
+        &[6_u32],
+        64,
+        3,
+        true,
+        &mut logits_dec,
+        &mut kv_moe_seq,
+    )
+    .unwrap();
+    ctx_dec.prepare_decode(6).unwrap();
+    recipe_moe.decode_step(&mut ctx_dec, &gguf_moe).unwrap();
+    assert!(logits_dec.iter().all(|v| v.is_finite()));
+
+    // Verify sigmoid router selection with `exp_probs_b` and `routed_scaling_factor`.
+    let sel = select_top_k_experts_sigmoid(
+        &[0.0, 0.0, 0.0, 0.0],
+        Some(&[0.0, 0.5, 0.25, -0.5]),
+        2,
+        true,
+        2.5,
+    );
+    assert_eq!(sel.len(), 2);
+    assert_eq!(sel[0].0, 1);
+    assert_eq!(sel[1].0, 2);
+    let weight_sum: f32 = sel.iter().map(|&(_, w)| w).sum();
+    assert!((weight_sum - 2.5).abs() < 1e-5);
+}
+
+#[test]
+fn m11_all_eight_iq_quants_admitted_across_ssm_recipes_and_matvec() {
+    let iq_quants = [
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ1_S,
+        QuantType::IQ1_M,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
+    ];
+    let mamba = Mamba2Recipe::new();
+    let rwkv = Rwkv7Recipe::new();
+    let granite = GraniteRecipe::new();
+    let lfm2 = Lfm2Recipe::new_lfm2();
+    let lfm2moe = Lfm2MoeRecipe::new();
+    let lfm3 = Lfm3Recipe::new();
+    let nemotron = NemotronHRecipe::new();
+    let nemotron_moe = NemotronHRecipe::new_moe();
+    let recipes: [&dyn ArchRecipe; 8] = [
+        &mamba,
+        &rwkv,
+        &granite,
+        &lfm2,
+        &lfm2moe,
+        &lfm3,
+        &nemotron,
+        &nemotron_moe,
+    ];
+    for recipe in recipes {
+        for q in iq_quants {
+            assert!(
+                recipe.supports_quant(q),
+                "{} must admit {q:?}",
+                recipe.architecture_id()
+            );
+        }
+    }
+
+    // Exercise matvec_any and PrequantizedInput across IQ2_XXS and IQ4_XS blocks (cols=256, rows=4).
+    for q in [QuantType::IQ2_XXS, QuantType::IQ4_XS] {
+        let rows = 4_usize;
+        let cols = 256_usize;
+        let mut raw = vec![0_u8; rows * q.block_bytes()];
+        for r in 0..rows {
+            let off = r * q.block_bytes();
+            // f16 d = 1.0 (0x3C00), deterministic non-zero payload bytes.
+            raw[off..off + 2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+            for b in 2..q.block_bytes() {
+                raw[off + b] = u8::try_from((r * 13 + b) & 0xff).unwrap_or(0);
+            }
+        }
+        let iq_shape = [cols, rows];
+        let view = TensorView::from_bytes("iq_test", q, &iq_shape, 0, &raw).unwrap();
+        let input: Vec<f32> = (0..cols)
+            .map(|i| f32::from(u8::try_from((i % 7) + 1).unwrap_or(1)) * 0.1)
+            .collect();
+        let mut out_any = vec![0.0_f32; rows];
+        matvec_any(&mut out_any, &view, &input).unwrap();
+        assert!(out_any.iter().all(|v| v.is_finite()));
+
+        let mut out_pq = vec![0.0_f32; rows];
+        let mut pq = PrequantizedInput::default();
+        pq.reset();
+        pq.matvec(&mut out_pq, &view, &input).unwrap();
+        assert_parity_slices(&out_any, &out_pq);
+    }
 }

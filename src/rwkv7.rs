@@ -10,7 +10,9 @@ use crate::cache::{
     CachedModelState, cached_is_rwkv7_authoritative_with, cached_optional_f32_with,
     cached_required_f32_with, model_cache_for,
 };
-use crate::dense::{finalize_scaled_logits, layernorm_optional_bias, rmsnorm_standard};
+use crate::dense::{
+    finalize_scaled_logits_with_prequant, layernorm_optional_bias, rmsnorm_standard,
+};
 use crate::weights::{
     PrequantizedInput, add_bias_if_present_strict, embed_token_into, has_any_tensor,
     is_supported_quant, matmul_linear_batch_strict, project_linear_into,
@@ -39,7 +41,7 @@ fn sigmoid_f32(x: f32) -> f32 {
 }
 
 /// Reusable scratch buffers for `RWKV-6` and `RWKV-7` decode and batched-CMix prefill.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct RwkvScratch {
     hidden: Vec<f32>,
     hidden_batch: Vec<f32>,
@@ -1360,7 +1362,7 @@ impl Rwkv7Recipe {
         }
 
         if !logits.is_empty() {
-            finalize_scaled_logits(
+            finalize_scaled_logits_with_prequant(
                 cache,
                 &scratch.hidden[..hidden_dim],
                 self.rms_eps,
@@ -1369,6 +1371,7 @@ impl Rwkv7Recipe {
                 logits,
                 weights,
                 &mut scratch.norm_final[..hidden_dim],
+                &mut scratch.prequant,
             )?;
         }
 
@@ -1581,7 +1584,7 @@ impl ArchRecipe for Rwkv7Recipe {
         if compute_logits && logits_len > 0 {
             let mut step_logits = vec![0.0_f32; logits_len];
             let last_range = (seq_len - 1) * hidden_dim..seq_len * hidden_dim;
-            finalize_scaled_logits(
+            finalize_scaled_logits_with_prequant(
                 cache,
                 &scratch.hidden_batch[last_range],
                 self.rms_eps,
@@ -1590,6 +1593,7 @@ impl ArchRecipe for Rwkv7Recipe {
                 &mut step_logits,
                 weights,
                 &mut scratch.norm_final[..hidden_dim],
+                &mut scratch.prequant,
             )?;
             arena.commit(step_num);
             ctx.logits_mut().copy_from_slice(&step_logits);

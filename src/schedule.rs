@@ -106,7 +106,7 @@ pub(crate) fn default_hybrid_layer_schedule(arch: &str, num_layers: usize) -> Ve
         let is_attn = match arch {
             "jamba" | "zamba2" => idx % 8 == 4,
             "granitehybrid" => idx % 8 == 7,
-            "lfm2" | "lfm2moe" => matches!(idx % 16, 2 | 5 | 8 | 10 | 12 | 14),
+            "lfm2" | "lfm2moe" | "lfm3" => matches!(idx % 16, 2 | 5 | 8 | 10 | 12 | 14),
             _ => true,
         };
         if is_attn {
@@ -115,7 +115,7 @@ pub(crate) fn default_hybrid_layer_schedule(arch: &str, num_layers: usize) -> Ve
             });
             kv_slot += 1;
         } else {
-            let kind = if matches!(arch, "lfm2" | "lfm2moe") {
+            let kind = if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
                 HybridLayerKind::Lfm2ShortConv {
                     recurrent_layer_slot: rec_slot,
                 }
@@ -173,7 +173,7 @@ pub fn resolve_hybrid_layer_schedule_for_metadata(
             let mut schedule = Vec::with_capacity(num_layers);
             let mut next_kv_slot = 0_usize;
             let mut next_recurrent_slot = 0_usize;
-            let use_shortconv = matches!(arch, "lfm2" | "lfm2moe");
+            let use_shortconv = matches!(arch, "lfm2" | "lfm2moe" | "lfm3");
             for idx in 0..num_layers {
                 let kv_heads = per_layer_kv.get(idx).copied().unwrap_or(0);
                 if kv_heads > 0 {
@@ -254,7 +254,7 @@ pub fn hybrid_recurrent_slot_floats(
     d_state: usize,
     l_cache: usize,
 ) -> Option<usize> {
-    if matches!(arch, "lfm2" | "lfm2moe") {
+    if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
         let dim = hidden_dim.max(2);
         let conv_hist = l_cache.max(2) - 1;
         dim.checked_mul(conv_hist)
@@ -291,14 +291,14 @@ pub fn estimate_hybrid_recurrent_bytes_per_layer(
     let d_conv = metadata.ssm_conv_kernel().unwrap_or(4).max(2);
     let d_state = metadata.ssm_state_size().unwrap_or(default_d_state).max(1);
     let l_cache = metadata.shortconv_l_cache().unwrap_or(3).max(2);
-    let err_msg = if matches!(arch, "lfm2" | "lfm2moe") {
+    let err_msg = if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
         "lfm2 shortconv state bytes overflowed usize"
     } else {
         "hybrid ssm state bytes overflowed usize"
     };
     let base_floats =
         hybrid_recurrent_slot_floats(arch, hidden_dim, d_inner, d_conv, d_state, l_cache);
-    let extra_xbc_conv = if !matches!(arch, "lfm2" | "lfm2moe")
+    let extra_xbc_conv = if !matches!(arch, "lfm2" | "lfm2moe" | "lfm3")
         && let Some(groups) = metadata.ssm_group_count()
     {
         groups
