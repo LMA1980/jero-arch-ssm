@@ -18,13 +18,15 @@ use jero_kernels_rvv::{RopeType, swiglu_f32};
 use crate::arena::{PingPongRecurrentArena, RECURRENT_HEADER_FLOATS};
 use crate::cache::{
     CachedLayerFlags, CachedModelState, cached_layer_flags_with, cached_optional_f32_with,
-    cached_required_f32_with, cached_ssm_heads_hint_with, model_cache_for,
+    cached_required_f32_with, cached_ssm_heads_hint_with, model_cache_for, with_tls_scratch,
 };
 use crate::dense::{
-    DenseAttnLayerSpec, DenseScratch, even_head_dim, finalize_scaled_logits_with_prequant,
-    relu_squared_inplace, rmsnorm_standard, run_decode_with, run_dense_attention_branch_prefill,
-    run_dense_attention_branch_sublayer, run_dense_relu2_ffn_batch, run_dense_swiglu_ffn_into,
-    run_dense_swiglu_ffn_prefill, select_top_k_experts_sigmoid,
+    DenseAttnLayerSpec, DenseScratch, ExpertBucket, MoeExpertBatchSpec, MoeExpertLayout,
+    MoeRoutingMode, even_head_dim, finalize_scaled_logits_with_prequant, relu_squared_inplace,
+    rmsnorm_standard, route_tokens_into_buckets, run_bucketed_moe_experts_batch, run_decode_with,
+    run_dense_attention_branch_prefill, run_dense_attention_branch_sublayer,
+    run_dense_relu2_ffn_batch, run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
+    select_top_k_experts_sigmoid,
 };
 use crate::hybrid::partition_hybrid_arena;
 use crate::mamba2::{
@@ -35,7 +37,7 @@ use crate::weights::{
     add_optional_bias_batch, embed_token_into, has_any_tensor,
     infer_dense_ffn_dim_from_descriptors, infer_dense_ffn_dim_from_weights, is_supported_quant,
     matvec_any, resolve_expert_matrix_strict, resolve_optional_tensor, resolve_required_tensor,
-    tensor_bounds_err,
+    tensor_bounds_err, validate_projection_view,
 };
 
 /// Per-layer block classification for heterogeneous `Nemotron-H` / `Nemotron-H MoE` checkpoints.
@@ -814,6 +816,304 @@ impl NemotronHRecipe {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched shared expert evaluates up + optional gate + down across seq_len tokens reusing prequant"
+    )]
+    fn run_shared_expert_batch(
+        &self,
+        layer: usize,
+        seq_len: usize,
+        hidden_dim: usize,
+        norm_in: &[f32],
+        out: &mut [f32],
+        weights: &dyn ModelWeights,
+        scratch: &mut DenseScratch,
+    ) -> Result<(), K3Error> {
+        let Some(sh_up_view) = resolve_optional_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_up_shexp.weight"),
+                &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight"),
+                &format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
+            ],
+        )?
+        else {
+            out.fill(0.0);
+            return Ok(());
+        };
+        let sh_ffn_dim =
+            infer_dim_from_proj_view(&sh_up_view, hidden_dim, self.shared_expert_ffn_dim.max(1))?;
+        let sh_dn_view = resolve_required_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_down_shexp.weight"),
+                &format!("model.layers.{layer}.mlp.shared_experts.down_proj.weight"),
+                &format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
+            ],
+        )?;
+        let sh_gt_view = resolve_optional_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_gate_shexp.weight"),
+                &format!("model.layers.{layer}.mlp.shared_experts.gate_proj.weight"),
+                &format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+            ],
+        )?;
+        validate_projection_view(&sh_up_view, sh_ffn_dim, hidden_dim)?;
+        validate_projection_view(&sh_dn_view, hidden_dim, sh_ffn_dim)?;
+        if let Some(ref gt_view) = sh_gt_view {
+            validate_projection_view(gt_view, sh_ffn_dim, hidden_dim)?;
+        }
+
+        scratch.up.resize(seq_len * sh_ffn_dim, 0.0);
+        scratch.prequant.matmul_batch(
+            &mut scratch.up[..seq_len * sh_ffn_dim],
+            &sh_up_view,
+            norm_in,
+            seq_len,
+        )?;
+        if let Some(ref gt_view) = sh_gt_view {
+            scratch.gate.resize(seq_len * sh_ffn_dim, 0.0);
+            scratch.act.resize(seq_len * sh_ffn_dim, 0.0);
+            scratch.prequant.matmul_batch(
+                &mut scratch.gate[..seq_len * sh_ffn_dim],
+                gt_view,
+                norm_in,
+                seq_len,
+            )?;
+            swiglu_f32(
+                &mut scratch.act[..seq_len * sh_ffn_dim],
+                &scratch.gate[..seq_len * sh_ffn_dim],
+                &scratch.up[..seq_len * sh_ffn_dim],
+            )?;
+            scratch.prequant.reset();
+            scratch.prequant.matmul_batch(
+                out,
+                &sh_dn_view,
+                &scratch.act[..seq_len * sh_ffn_dim],
+                seq_len,
+            )?;
+        } else {
+            relu_squared_inplace(&mut scratch.up[..seq_len * sh_ffn_dim]);
+            scratch.prequant.reset();
+            scratch.prequant.matmul_batch(
+                out,
+                &sh_dn_view,
+                &scratch.up[..seq_len * sh_ffn_dim],
+                seq_len,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn compute_moe_buckets_batch(
+        &self,
+        cache: Option<&CachedModelState>,
+        layer: usize,
+        seq_len: usize,
+        norm_in: &[f32],
+        weights: &dyn ModelWeights,
+        scratch: &mut DenseScratch,
+    ) -> Result<Vec<ExpertBucket>, K3Error> {
+        let hidden_dim = self.hidden_dim.max(2);
+        let router_view = resolve_required_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_gate_inp.weight"),
+                &format!("model.layers.{layer}.mlp.gate.weight"),
+                &format!("model.layers.{layer}.block_sparse_moe.gate.weight"),
+                &format!("backbone.layers.{layer}.mixer.gate.weight"),
+            ],
+        )?;
+        let eff_experts = infer_dim_from_proj_view(&router_view, hidden_dim, 0)?;
+        if self.num_experts > 0 && eff_experts > self.num_experts {
+            return Err(tensor_bounds_err(
+                &router_view,
+                format!(
+                    "MoE router row count {eff_experts} exceeds configured num_experts {}",
+                    self.num_experts
+                ),
+            ));
+        }
+        scratch.router_logits.resize(seq_len * eff_experts, 0.0);
+        scratch.prequant.reset();
+        scratch.prequant.matmul_batch(
+            &mut scratch.router_logits[..seq_len * eff_experts],
+            &router_view,
+            norm_in,
+            seq_len,
+        )?;
+        let bias_opt = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &format!("blk.{layer}.exp_probs_b.bias"),
+                &format!("blk.{layer}.exp_probs_b"),
+                &format!("model.layers.{layer}.mlp.gate.e_score_correction_bias"),
+                &format!("model.layers.{layer}.feed_forward.expert_bias"),
+            ],
+            eff_experts,
+        )?;
+        let top_k = self
+            .per_layer_expert_used
+            .get(layer)
+            .copied()
+            .filter(|&v| v > 0)
+            .unwrap_or(self.num_experts_per_tok)
+            .max(1)
+            .min(eff_experts);
+        let buckets = route_tokens_into_buckets(
+            &scratch.router_logits[..seq_len * eff_experts],
+            seq_len,
+            eff_experts,
+            bias_opt.as_deref(),
+            MoeRoutingMode::Sigmoid {
+                top_k,
+                normalize_weights: self.normalize_expert_weights,
+                routed_scaling_factor: self.routed_scaling_factor,
+            },
+        );
+        Ok(buckets)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched Nemotron-H MoE evaluates router, shared expert, optional latent, and bucketed experts via matmul_batch"
+    )]
+    fn run_moe_batch(
+        &self,
+        cache: Option<&CachedModelState>,
+        layer: usize,
+        seq_len: usize,
+        norm_in: &[f32],
+        out: &mut [f32],
+        weights: &dyn ModelWeights,
+        scratch: &mut DenseScratch,
+    ) -> Result<(), K3Error> {
+        let hidden_dim = self.hidden_dim.max(2);
+        let buckets =
+            self.compute_moe_buckets_batch(cache, layer, seq_len, norm_in, weights, scratch)?;
+        let eff_experts = buckets.len();
+
+        let latent_down_view = resolve_optional_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_latent_down.weight"),
+                &format!("model.layers.{layer}.mlp.fc1_latent_proj.weight"),
+            ],
+        )?;
+        let mut latent_buf = Vec::new();
+        let moe_dim = if let Some(ref ld_view) = latent_down_view {
+            let l_dim = infer_dim_from_proj_view(
+                ld_view,
+                hidden_dim,
+                self.moe_latent_size.unwrap_or(hidden_dim),
+            )?;
+            validate_projection_view(ld_view, l_dim, hidden_dim)?;
+            latent_buf.resize(seq_len * l_dim, 0.0);
+            scratch.prequant.matmul_batch(
+                &mut latent_buf[..seq_len * l_dim],
+                ld_view,
+                norm_in,
+                seq_len,
+            )?;
+            l_dim
+        } else {
+            hidden_dim
+        };
+
+        self.run_shared_expert_batch(layer, seq_len, hidden_dim, norm_in, out, weights, scratch)?;
+
+        Self::run_routed_moe_with_latent_batch(
+            weights,
+            MoeExpertBatchSpec {
+                layer,
+                moe_dim,
+                eff_experts,
+                expert_ffn_dim: self.expert_ffn_dim.max(1),
+                layout: MoeExpertLayout::NemotronOptionalGate,
+            },
+            seq_len,
+            hidden_dim,
+            latent_down_view
+                .is_some()
+                .then_some(&latent_buf[..seq_len * moe_dim]),
+            norm_in,
+            &buckets,
+            out,
+            scratch,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates bucketed routed experts and optional latent up-projection into out"
+    )]
+    fn run_routed_moe_with_latent_batch(
+        weights: &dyn ModelWeights,
+        expert_spec: MoeExpertBatchSpec,
+        seq_len: usize,
+        hidden_dim: usize,
+        latent_in: Option<&[f32]>,
+        norm_in: &[f32],
+        buckets: &[ExpertBucket],
+        out: &mut [f32],
+        scratch: &mut DenseScratch,
+    ) -> Result<(), K3Error> {
+        let layer = expert_spec.layer;
+        let moe_dim = expert_spec.moe_dim;
+        let latent_up_view = resolve_optional_tensor(
+            weights,
+            &[
+                &format!("blk.{layer}.ffn_latent_up.weight"),
+                &format!("model.layers.{layer}.mlp.fc2_latent_proj.weight"),
+            ],
+        )?;
+        let moe_in = latent_in.unwrap_or(norm_in);
+        if latent_in.is_none() && latent_up_view.is_none() {
+            return run_bucketed_moe_experts_batch(
+                weights,
+                expert_spec,
+                moe_in,
+                buckets,
+                out,
+                scratch,
+            );
+        }
+        let mut moe_acc = vec![0.0_f32; seq_len * moe_dim];
+        run_bucketed_moe_experts_batch(
+            weights,
+            expert_spec,
+            moe_in,
+            buckets,
+            &mut moe_acc,
+            scratch,
+        )?;
+        if let Some(ref lu_view) = latent_up_view {
+            validate_projection_view(lu_view, hidden_dim, moe_dim)?;
+            scratch.expert_out.resize(seq_len * hidden_dim, 0.0);
+            scratch.prequant.reset();
+            scratch.prequant.matmul_batch(
+                &mut scratch.expert_out[..seq_len * hidden_dim],
+                lu_view,
+                &moe_acc,
+                seq_len,
+            )?;
+            for (dst, &src) in out
+                .iter_mut()
+                .zip(scratch.expert_out[..seq_len * hidden_dim].iter())
+            {
+                *dst += src;
+            }
+        } else {
+            for (dst, &src) in out.iter_mut().zip(moe_acc.iter()) {
+                *dst += src;
+            }
+        }
+        Ok(())
+    }
+
     fn run_moe_block(
         &self,
         cache: Option<&CachedModelState>,
@@ -835,24 +1135,31 @@ impl NemotronHRecipe {
             )?;
         }
         let norm_copy = std::mem::take(&mut scratch.norm_ffn_in);
-        let mut out_tok = vec![0.0_f32; hidden_dim];
-        scratch.ffn_out.resize(seq_len * hidden_dim, 0.0);
-        for t in 0..seq_len {
-            let res = self.run_moe_token(
+        let mut ffn_out = std::mem::take(&mut scratch.ffn_out);
+        ffn_out.resize(seq_len * hidden_dim, 0.0);
+        let res = if seq_len <= 1 {
+            self.run_moe_token(
                 cache,
                 layer,
-                &norm_copy[t * hidden_dim..(t + 1) * hidden_dim],
-                &mut out_tok,
+                &norm_copy[..hidden_dim],
+                &mut ffn_out[..hidden_dim],
                 weights,
                 scratch,
-            );
-            if let Err(e) = res {
-                scratch.norm_ffn_in = norm_copy;
-                return Err(e);
-            }
-            scratch.ffn_out[t * hidden_dim..(t + 1) * hidden_dim].copy_from_slice(&out_tok);
-        }
+            )
+        } else {
+            self.run_moe_batch(
+                cache,
+                layer,
+                seq_len,
+                &norm_copy[..seq_len * hidden_dim],
+                &mut ffn_out[..seq_len * hidden_dim],
+                weights,
+                scratch,
+            )
+        };
         scratch.norm_ffn_in = norm_copy;
+        scratch.ffn_out = ffn_out;
+        res?;
         for (h, &f) in h_seq
             .iter_mut()
             .zip(scratch.ffn_out[..seq_len * hidden_dim].iter())
@@ -1133,25 +1440,18 @@ impl NemotronHRecipe {
         let n_ctx = ctx.n_ctx();
 
         if seq_len == 1 {
-            let logits_len = ctx.logits().len();
             let compute_logits = ctx.compute_logits();
-            let mut step_logits = if compute_logits && logits_len > 0 {
-                vec![0.0_f32; logits_len]
-            } else {
-                Vec::new()
-            };
+            let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+            let step_logits = if compute_logits { logits_buf } else { &mut [] };
             self.execute_single_token(
                 cache,
                 (prompt[0], start_pos, end_pos, n_ctx),
-                &mut step_logits,
-                ctx.kv_cache_mut(),
+                step_logits,
+                kv_cache,
                 weights,
                 &mut dense_scratch,
                 &mut mamba_scratch,
             )?;
-            if compute_logits && logits_len > 0 {
-                ctx.logits_mut().copy_from_slice(&step_logits);
-            }
             let _ = ctx.advance_position(1)?;
             return Ok(());
         }
@@ -1193,9 +1493,9 @@ impl NemotronHRecipe {
         }
 
         let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
+        let (final_logits, kv_slice, _) = ctx.buffers_and_scratch_mut();
+        let logits_len = final_logits.len();
         let kv_dim = n_kv * head_d_even;
-        let kv_slice = ctx.kv_cache_mut();
         let (kv_region_len, rec_end) = partition_hybrid_arena(
             kv_slice.len(),
             num_kv_layers,
@@ -1340,12 +1640,7 @@ impl NemotronHRecipe {
             }
         }
 
-        let mut final_logits = if compute_logits && logits_len > 0 {
-            vec![0.0_f32; logits_len]
-        } else {
-            Vec::new()
-        };
-        if !final_logits.is_empty() {
+        if compute_logits && logits_len > 0 {
             dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
             let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
             finalize_scaled_logits_with_prequant(
@@ -1354,7 +1649,7 @@ impl NemotronHRecipe {
                 self.rms_eps,
                 1.0,
                 false,
-                &mut final_logits,
+                final_logits,
                 weights,
                 &mut dense_scratch.norm_hidden[..hidden_dim],
                 &mut dense_scratch.prequant,
@@ -1363,9 +1658,6 @@ impl NemotronHRecipe {
 
         let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
         rec_arena.commit(step_num);
-        if !final_logits.is_empty() {
-            ctx.logits_mut().copy_from_slice(&final_logits);
-        }
         let _ = ctx.advance_position(seq_len)?;
         Ok(())
     }
@@ -1474,6 +1766,11 @@ fn default_nemotron_schedule_from_kv(
     schedule
 }
 
+std::thread_local! {
+    static NEMOTRON_H_DECODE_SCRATCH: std::cell::RefCell<Option<(DenseScratch, MambaScratch)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ArchRecipe for NemotronHRecipe {
     fn architecture_id(&self) -> &'static str {
         self.architecture_id
@@ -1499,18 +1796,21 @@ impl ArchRecipe for NemotronHRecipe {
         let n_ctx = ctx.n_ctx();
         let cache_arc = model_cache_for(weights);
         let cache = cache_arc.as_deref();
-        let mut dense_scratch = DenseScratch::default();
-        let mut mamba_scratch = MambaScratch::default();
-        run_decode_with(ctx, self.architecture_id, |tok, pos, kv, logits| {
-            self.execute_single_token(
-                cache,
-                (tok, pos, pos + 1, n_ctx),
-                logits,
-                kv,
-                weights,
-                &mut dense_scratch,
-                &mut mamba_scratch,
-            )
-        })
+        with_tls_scratch(
+            &NEMOTRON_H_DECODE_SCRATCH,
+            |(dense_scratch, mamba_scratch)| {
+                run_decode_with(ctx, self.architecture_id, |tok, pos, kv, logits| {
+                    self.execute_single_token(
+                        cache,
+                        (tok, pos, pos + 1, n_ctx),
+                        logits,
+                        kv,
+                        weights,
+                        dense_scratch,
+                        mamba_scratch,
+                    )
+                })
+            },
+        )
     }
 }

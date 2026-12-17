@@ -11,10 +11,10 @@ use jero_kernels_rvv::{
 use crate::arena::{PingPongRecurrentArena, RECURRENT_HEADER_FLOATS};
 use crate::cache::{
     CachedLayerFlags, CachedModelState, cached_layer_flags_with, cached_optional_f32_with,
-    cached_required_f32_with, cached_ssm_heads_hint_with, model_cache_for,
+    cached_required_f32_with, cached_ssm_heads_hint_with, model_cache_for, with_tls_scratch,
 };
 use crate::dense::{
-    DenseAttnLayerSpec, DenseScratch, dispatch_moe_ffn_strict, even_head_dim,
+    DenseAttnLayerSpec, DenseScratch, dispatch_moe_ffn_batch, even_head_dim,
     finalize_scaled_logits_with_prequant, rmsnorm_standard, router_present, run_decode_with,
     run_dense_attention_prefill_scaled, run_dense_attention_sublayer_scaled,
     run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
@@ -1396,26 +1396,19 @@ impl HybridSsmTransformerRecipe {
         let n_ctx = ctx.n_ctx();
 
         if seq_len == 1 {
-            let logits_len = ctx.logits().len();
             let compute_logits = ctx.compute_logits();
-            let mut step_logits = if compute_logits && logits_len > 0 {
-                vec![0.0_f32; logits_len]
-            } else {
-                Vec::new()
-            };
+            let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+            let step_logits = if compute_logits { logits_buf } else { &mut [] };
             self.execute_hybrid_token(
                 cache,
                 (prompt[0], start_pos, end_pos, n_ctx),
-                &mut step_logits,
-                ctx.kv_cache_mut(),
+                step_logits,
+                kv_cache,
                 weights,
                 &mut dense_scratch,
                 &mut mamba_scratch,
                 |layer, norm_in, w, ds| run_ffn_batch(cache, layer, 1, norm_in, w, ds),
             )?;
-            if compute_logits && logits_len > 0 {
-                ctx.logits_mut().copy_from_slice(&step_logits);
-            }
             let _ = ctx.advance_position(1)?;
             return Ok(());
         }
@@ -1483,9 +1476,9 @@ impl HybridSsmTransformerRecipe {
         }
 
         let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
+        let (final_logits, kv_slice, _) = ctx.buffers_and_scratch_mut();
+        let logits_len = final_logits.len();
         let kv_dim = n_kv * head_d_even;
-        let kv_slice = ctx.kv_cache_mut();
         let (kv_region_len, rec_end) = partition_hybrid_arena(
             kv_slice.len(),
             num_kv_layers,
@@ -1566,12 +1559,7 @@ impl HybridSsmTransformerRecipe {
             }
         }
 
-        let mut final_logits = if compute_logits && logits_len > 0 {
-            vec![0.0_f32; logits_len]
-        } else {
-            Vec::new()
-        };
-        if !final_logits.is_empty() {
+        if compute_logits && logits_len > 0 {
             dense_scratch.norm_hidden.resize(hidden_dim, 0.0);
             let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
             finalize_scaled_logits_with_prequant(
@@ -1580,7 +1568,7 @@ impl HybridSsmTransformerRecipe {
                 self.rms_eps,
                 self.logit_scale,
                 false,
-                &mut final_logits,
+                final_logits,
                 weights,
                 &mut dense_scratch.norm_hidden[..hidden_dim],
                 &mut dense_scratch.prequant,
@@ -1589,9 +1577,6 @@ impl HybridSsmTransformerRecipe {
 
         let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
         rec_arena.commit(step_num);
-        if !final_logits.is_empty() {
-            ctx.logits_mut().copy_from_slice(&final_logits);
-        }
         let _ = ctx.advance_position(seq_len)?;
         Ok(())
     }
@@ -1638,6 +1623,11 @@ pub(crate) fn partition_hybrid_arena(
     (0, total_floats)
 }
 
+std::thread_local! {
+    static HYBRID_DECODE_SCRATCH: std::cell::RefCell<Option<(DenseScratch, MambaScratch)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ArchRecipe for HybridSsmTransformerRecipe {
     fn architecture_id(&self) -> &'static str {
         self.architecture_id
@@ -1673,21 +1663,21 @@ impl ArchRecipe for HybridSsmTransformerRecipe {
         let n_ctx = ctx.n_ctx();
         let cache_arc = model_cache_for(weights);
         let cache = cache_arc.as_deref();
-        let mut dense_scratch = DenseScratch::default();
-        let mut mamba_scratch = MambaScratch::default();
-        run_decode_with(ctx, self.architecture_id, |tok, pos, kv, logits| {
-            self.execute_hybrid_token(
-                cache,
-                (tok, pos, pos + 1, n_ctx),
-                logits,
-                kv,
-                weights,
-                &mut dense_scratch,
-                &mut mamba_scratch,
-                |layer, norm_in, w, ds| {
-                    run_dense_swiglu_ffn_into(layer, hidden_dim, ffn_dim, norm_in, w, ds)
-                },
-            )
+        with_tls_scratch(&HYBRID_DECODE_SCRATCH, |(dense_scratch, mamba_scratch)| {
+            run_decode_with(ctx, self.architecture_id, |tok, pos, kv, logits| {
+                self.execute_hybrid_token(
+                    cache,
+                    (tok, pos, pos + 1, n_ctx),
+                    logits,
+                    kv,
+                    weights,
+                    dense_scratch,
+                    mamba_scratch,
+                    |layer, norm_in, w, ds| {
+                        run_dense_swiglu_ffn_into(layer, hidden_dim, ffn_dim, norm_in, w, ds)
+                    },
+                )
+            })
         })
     }
 }
@@ -1791,23 +1781,23 @@ impl Lfm2MoeRecipe {
                 dense_scratch,
             );
         }
-        dense_scratch.ffn_out.resize(seq_len * hidden_dim, 0.0);
-        for t in 0..seq_len {
-            let mut out_tok = vec![0.0_f32; hidden_dim];
-            let _ = dispatch_moe_ffn_strict(
-                cache,
-                &mut out_tok,
-                &norm_in[t * hidden_dim..(t + 1) * hidden_dim],
-                layer,
-                self.num_experts,
-                self.num_experts_per_tok,
-                self.expert_ffn_dim,
-                weights,
-                dense_scratch,
-            )?;
-            dense_scratch.ffn_out[t * hidden_dim..(t + 1) * hidden_dim].copy_from_slice(&out_tok);
-        }
-        Ok(())
+        let mut ffn_out = std::mem::take(&mut dense_scratch.ffn_out);
+        ffn_out.resize(seq_len * hidden_dim, 0.0);
+        let res = dispatch_moe_ffn_batch(
+            cache,
+            &mut ffn_out[..seq_len * hidden_dim],
+            norm_in,
+            seq_len,
+            hidden_dim,
+            layer,
+            self.num_experts,
+            self.num_experts_per_tok,
+            self.expert_ffn_dim,
+            weights,
+            dense_scratch,
+        );
+        dense_scratch.ffn_out = ffn_out;
+        res
     }
 }
 
@@ -1839,21 +1829,21 @@ impl ArchRecipe for Lfm2MoeRecipe {
         let n_ctx = ctx.n_ctx();
         let cache_arc = model_cache_for(weights);
         let cache = cache_arc.as_deref();
-        let mut dense_scratch = DenseScratch::default();
-        let mut mamba_scratch = MambaScratch::default();
-        run_decode_with(ctx, "lfm2moe", |tok, pos, kv, logits| {
-            self.base.execute_hybrid_token(
-                cache,
-                (tok, pos, pos + 1, n_ctx),
-                logits,
-                kv,
-                weights,
-                &mut dense_scratch,
-                &mut mamba_scratch,
-                |layer, norm_in, w, ds| {
-                    self.execute_layer_ffn_batch(cache, layer, 1, norm_in, w, ds)
-                },
-            )
+        with_tls_scratch(&HYBRID_DECODE_SCRATCH, |(dense_scratch, mamba_scratch)| {
+            run_decode_with(ctx, "lfm2moe", |tok, pos, kv, logits| {
+                self.base.execute_hybrid_token(
+                    cache,
+                    (tok, pos, pos + 1, n_ctx),
+                    logits,
+                    kv,
+                    weights,
+                    dense_scratch,
+                    mamba_scratch,
+                    |layer, norm_in, w, ds| {
+                        self.execute_layer_ffn_batch(cache, layer, 1, norm_in, w, ds)
+                    },
+                )
+            })
         })
     }
 }

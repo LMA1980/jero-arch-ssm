@@ -1,7 +1,7 @@
 //! Self-contained normalization, attention, `SwiGLU` FFN, `MoE` routing, reusable scratch buffers,
 //! and batched prefill helpers.
 
-use jero_core::{ExecutionContext, K3Error, ModelWeights};
+use jero_core::{ExecutionContext, K3Error, ModelWeights, TensorView};
 use jero_kernels_rvv::{
     AttentionMaskConfig, BaselineKernel, RopeType, VectorKernel, apply_rope_inplace_with_layout,
     apply_rope_with_inv_freq_and_layout, gqa_causal_attention_f32,
@@ -13,10 +13,10 @@ use crate::cache::{
 };
 use crate::weights::{
     OUTPUT_NORM_BIAS_CANDIDATES, OUTPUT_NORM_CANDIDATES, PrequantizedInput,
-    add_bias_if_present_strict, add_optional_bias_batch, matmul_linear_batch_strict_with_prequant,
-    matvec_any, project_linear_into_with_prequant, project_lm_head_strict_with_prequant,
-    resolve_expert_matrix_strict, resolve_optional_tensor, resolve_required_tensor,
-    tensor_bounds_err,
+    add_bias_if_present_strict, add_optional_bias_batch, has_any_tensor,
+    matmul_linear_batch_strict_with_prequant, matvec_any, project_linear_into_with_prequant,
+    project_lm_head_strict_with_prequant, resolve_expert_matrix_strict, resolve_optional_tensor,
+    resolve_required_tensor, tensor_bounds_err, validate_projection_view,
 };
 
 #[must_use]
@@ -67,6 +67,7 @@ pub(crate) struct DenseScratch {
     pub(crate) act: Vec<f32>,
     pub(crate) ffn_out: Vec<f32>,
     pub(crate) head_tmp: Vec<f32>,
+    pub(crate) expert_in: Vec<f32>,
     pub(crate) expert_out: Vec<f32>,
     pub(crate) router_logits: Vec<f32>,
     pub(crate) prequant: PrequantizedInput,
@@ -1450,9 +1451,9 @@ fn select_experts_with_optional_bias(
 }
 
 fn run_single_swiglu_expert_into(
-    expert_gate: &jero_core::TensorView<'_>,
-    expert_up: &jero_core::TensorView<'_>,
-    expert_down: &jero_core::TensorView<'_>,
+    expert_gate: &TensorView<'_>,
+    expert_up: &TensorView<'_>,
+    expert_down: &TensorView<'_>,
     norm_ffn_in: &[f32],
     expert_ffn_dim: usize,
     scratch: &mut DenseScratch,
@@ -1492,11 +1493,408 @@ fn run_single_swiglu_expert_into(
     )
 }
 
+fn resolve_expert_views(
+    weights: &dyn ModelWeights,
+    layer: usize,
+    expert_idx: usize,
+    eff_experts: usize,
+    layout: MoeExpertLayout,
+) -> Result<(Option<TensorView<'_>>, TensorView<'_>, TensorView<'_>), K3Error> {
+    let gate_stack = format!("blk.{layer}.ffn_gate_exps.weight");
+    let up_stack = format!("blk.{layer}.ffn_up_exps.weight");
+    let down_stack = format!("blk.{layer}.ffn_down_exps.weight");
+    match layout {
+        MoeExpertLayout::SwigluStandard => {
+            let gate_view = resolve_expert_matrix_strict(
+                weights,
+                &[&gate_stack],
+                &[
+                    &format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight"),
+                    &format!(
+                        "model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w1.weight"
+                    ),
+                    &format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w1.weight"),
+                ],
+                expert_idx,
+                eff_experts,
+            )?;
+            let up_view = resolve_expert_matrix_strict(
+                weights,
+                &[&up_stack],
+                &[
+                    &format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight"),
+                    &format!(
+                        "model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w3.weight"
+                    ),
+                    &format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w3.weight"),
+                ],
+                expert_idx,
+                eff_experts,
+            )?;
+            let down_view = resolve_expert_matrix_strict(
+                weights,
+                &[&down_stack],
+                &[
+                    &format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight"),
+                    &format!(
+                        "model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w2.weight"
+                    ),
+                    &format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w2.weight"),
+                ],
+                expert_idx,
+                eff_experts,
+            )?;
+            Ok((Some(gate_view), up_view, down_view))
+        }
+        MoeExpertLayout::NemotronOptionalGate => {
+            let up_view = resolve_expert_matrix_strict(
+                weights,
+                &[&up_stack],
+                &[
+                    &format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{expert_idx}.up_proj.weight"),
+                ],
+                expert_idx,
+                eff_experts,
+            )?;
+            let down_view = resolve_expert_matrix_strict(
+                weights,
+                &[&down_stack],
+                &[
+                    &format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{expert_idx}.down_proj.weight"),
+                ],
+                expert_idx,
+                eff_experts,
+            )?;
+            let gate_idx_gguf = format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight");
+            let gate_idx_hf =
+                format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_proj.weight");
+            let gate_view = if weights.contains_tensor(&gate_stack)
+                || has_any_tensor(weights, &[&gate_idx_gguf, &gate_idx_hf])
+            {
+                Some(resolve_expert_matrix_strict(
+                    weights,
+                    &[&gate_stack],
+                    &[&gate_idx_gguf, &gate_idx_hf],
+                    expert_idx,
+                    eff_experts,
+                )?)
+            } else {
+                None
+            };
+            Ok((gate_view, up_view, down_view))
+        }
+    }
+}
+
+fn infer_expert_ffn_dim(
+    view: &TensorView<'_>,
+    moe_dim: usize,
+    fallback_dim: usize,
+) -> Result<usize, K3Error> {
+    let shape = view.shape();
+    if shape.len() == 2 {
+        if shape[0] == moe_dim && shape[1] > 0 {
+            return Ok(shape[1]);
+        }
+        if shape[1] == moe_dim && shape[0] > 0 {
+            return Ok(shape[0]);
+        }
+        return Err(tensor_bounds_err(
+            view,
+            format!(
+                "expert projection shape [{}, {}] incompatible with moe_dim {moe_dim}",
+                shape[0], shape[1]
+            ),
+        ));
+    }
+    let elems = view.num_elements();
+    if elems > 0 && moe_dim > 0 && elems % moe_dim == 0 {
+        return Ok(elems / moe_dim);
+    }
+    Err(tensor_bounds_err(
+        view,
+        format!(
+            "expert projection elements {elems} incompatible with moe_dim {moe_dim} (expected expert_ffn_dim={fallback_dim})"
+        ),
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MoeRoutingMode {
+    Softmax {
+        top_k: usize,
+    },
+    Sigmoid {
+        top_k: usize,
+        normalize_weights: bool,
+        routed_scaling_factor: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MoeExpertLayout {
+    SwigluStandard,
+    NemotronOptionalGate,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoeExpertBatchSpec {
+    pub(crate) layer: usize,
+    pub(crate) moe_dim: usize,
+    pub(crate) eff_experts: usize,
+    pub(crate) expert_ffn_dim: usize,
+    pub(crate) layout: MoeExpertLayout,
+}
+
+pub(crate) type ExpertBucket = Vec<(usize, f32)>;
+
+pub(crate) fn route_tokens_into_buckets(
+    router_logits: &[f32],
+    seq_len: usize,
+    eff_experts: usize,
+    bias_opt: Option<&[f32]>,
+    routing: MoeRoutingMode,
+) -> Vec<ExpertBucket> {
+    let mut buckets = vec![Vec::new(); eff_experts];
+    for tok_idx in 0..seq_len {
+        let tok_logits = &router_logits[tok_idx * eff_experts..(tok_idx + 1) * eff_experts];
+        let selected = match routing {
+            MoeRoutingMode::Softmax { top_k } => {
+                select_experts_with_optional_bias(tok_logits, bias_opt, top_k.min(eff_experts))
+            }
+            MoeRoutingMode::Sigmoid {
+                top_k,
+                normalize_weights,
+                routed_scaling_factor,
+            } => select_top_k_experts_sigmoid(
+                tok_logits,
+                bias_opt,
+                top_k.min(eff_experts),
+                normalize_weights,
+                routed_scaling_factor,
+            ),
+        };
+        for (expert_idx, gate_weight) in selected {
+            if expert_idx < eff_experts {
+                buckets[expert_idx].push((tok_idx, gate_weight));
+            }
+        }
+    }
+    buckets
+}
+
+pub(crate) fn run_bucketed_moe_experts_batch(
+    weights: &dyn ModelWeights,
+    spec: MoeExpertBatchSpec,
+    moe_in: &[f32],
+    buckets: &[ExpertBucket],
+    moe_out: &mut [f32],
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
+    let moe_dim = spec.moe_dim;
+    for (expert_idx, bucket) in buckets.iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
+        let m_e = bucket.len();
+        let (gate_view_opt, up_view, down_view) = resolve_expert_views(
+            weights,
+            spec.layer,
+            expert_idx,
+            spec.eff_experts,
+            spec.layout,
+        )?;
+        let eff_exp_ffn = infer_expert_ffn_dim(&up_view, moe_dim, spec.expert_ffn_dim)?;
+        validate_projection_view(&up_view, eff_exp_ffn, moe_dim)?;
+        validate_projection_view(&down_view, moe_dim, eff_exp_ffn)?;
+        if let Some(ref gate_view) = gate_view_opt {
+            validate_projection_view(gate_view, eff_exp_ffn, moe_dim)?;
+        }
+
+        scratch.expert_in.resize(m_e * moe_dim, 0.0);
+        for (row_idx, &(tok_idx, _)) in bucket.iter().enumerate() {
+            let src = &moe_in[tok_idx * moe_dim..(tok_idx + 1) * moe_dim];
+            scratch.expert_in[row_idx * moe_dim..(row_idx + 1) * moe_dim].copy_from_slice(src);
+        }
+
+        scratch.up.resize(m_e * eff_exp_ffn, 0.0);
+        scratch.expert_out.resize(m_e * moe_dim, 0.0);
+        scratch.prequant.reset();
+        scratch.prequant.matmul_batch(
+            &mut scratch.up[..m_e * eff_exp_ffn],
+            &up_view,
+            &scratch.expert_in[..m_e * moe_dim],
+            m_e,
+        )?;
+        if let Some(ref gate_view) = gate_view_opt {
+            scratch.gate.resize(m_e * eff_exp_ffn, 0.0);
+            scratch.act.resize(m_e * eff_exp_ffn, 0.0);
+            scratch.prequant.matmul_batch(
+                &mut scratch.gate[..m_e * eff_exp_ffn],
+                gate_view,
+                &scratch.expert_in[..m_e * moe_dim],
+                m_e,
+            )?;
+            swiglu_f32(
+                &mut scratch.act[..m_e * eff_exp_ffn],
+                &scratch.gate[..m_e * eff_exp_ffn],
+                &scratch.up[..m_e * eff_exp_ffn],
+            )?;
+            scratch.prequant.reset();
+            scratch.prequant.matmul_batch(
+                &mut scratch.expert_out[..m_e * moe_dim],
+                &down_view,
+                &scratch.act[..m_e * eff_exp_ffn],
+                m_e,
+            )?;
+        } else {
+            relu_squared_inplace(&mut scratch.up[..m_e * eff_exp_ffn]);
+            scratch.prequant.reset();
+            scratch.prequant.matmul_batch(
+                &mut scratch.expert_out[..m_e * moe_dim],
+                &down_view,
+                &scratch.up[..m_e * eff_exp_ffn],
+                m_e,
+            )?;
+        }
+
+        for (row_idx, &(tok_idx, gate_weight)) in bucket.iter().enumerate() {
+            let src = &scratch.expert_out[row_idx * moe_dim..(row_idx + 1) * moe_dim];
+            let dst = &mut moe_out[tok_idx * moe_dim..(tok_idx + 1) * moe_dim];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += gate_weight * s;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched MoE FFN dispatch accepts sequence dims, layer geometry, weights, cache, and reusable scratch"
+)]
+pub(crate) fn dispatch_moe_ffn_batch(
+    cache: Option<&CachedModelState>,
+    out: &mut [f32],
+    norm_ffn_in: &[f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    layer: usize,
+    num_experts: usize,
+    top_k: usize,
+    expert_ffn_dim: usize,
+    weights: &dyn ModelWeights,
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
+    if seq_len <= 1 {
+        let _ = dispatch_moe_ffn_strict(
+            cache,
+            out,
+            norm_ffn_in,
+            layer,
+            num_experts,
+            top_k,
+            expert_ffn_dim,
+            weights,
+            scratch,
+        )?;
+        return Ok(());
+    }
+    if out.len() != seq_len * hidden_dim
+        || norm_ffn_in.len() != seq_len * hidden_dim
+        || hidden_dim == 0
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: format!("blk.{layer}.ffn_gate_inp.weight"),
+            offset: 0,
+            byte_len: out.len(),
+            buffer_len: seq_len * hidden_dim,
+            reason: "batched MoE FFN buffer length mismatch".to_owned(),
+        });
+    }
+    if num_experts == 0 || top_k == 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "lfm2moe".to_owned(),
+            reason: format!(
+                "MoE dispatch requires num_experts > 0 and top_k > 0 (got {num_experts}, {top_k})"
+            ),
+        });
+    }
+    out.fill(0.0);
+
+    let router_view = resolve_required_tensor(
+        weights,
+        &[
+            &format!("blk.{layer}.ffn_gate_inp.weight"),
+            &format!("model.layers.{layer}.block_sparse_moe.gate.weight"),
+            &format!("model.layers.{layer}.feed_forward.gate.weight"),
+        ],
+    )?;
+    let router_elems = router_view.num_elements();
+    if router_elems == 0 || router_elems % hidden_dim != 0 {
+        return Err(tensor_bounds_err(
+            &router_view,
+            format!("MoE router elements {router_elems} not divisible by hidden_dim {hidden_dim}"),
+        ));
+    }
+    let eff_experts = router_elems / hidden_dim;
+    if eff_experts == 0 || eff_experts > num_experts {
+        return Err(tensor_bounds_err(
+            &router_view,
+            format!(
+                "MoE router row count {eff_experts} outside configured num_experts {num_experts}"
+            ),
+        ));
+    }
+
+    scratch.router_logits.resize(seq_len * eff_experts, 0.0);
+    scratch.prequant.reset();
+    scratch.prequant.matmul_batch(
+        &mut scratch.router_logits[..seq_len * eff_experts],
+        &router_view,
+        norm_ffn_in,
+        seq_len,
+    )?;
+
+    let bias_opt = cached_optional_f32_with(
+        cache,
+        weights,
+        &[
+            &format!("blk.{layer}.exp_probs_b.bias"),
+            &format!("blk.{layer}.exp_probs_b"),
+            &format!("model.layers.{layer}.feed_forward.expert_bias"),
+        ],
+        eff_experts,
+    )?;
+    let buckets = route_tokens_into_buckets(
+        &scratch.router_logits[..seq_len * eff_experts],
+        seq_len,
+        eff_experts,
+        bias_opt.as_deref(),
+        MoeRoutingMode::Softmax { top_k },
+    );
+    run_bucketed_moe_experts_batch(
+        weights,
+        MoeExpertBatchSpec {
+            layer,
+            moe_dim: hidden_dim,
+            eff_experts,
+            expert_ffn_dim,
+            layout: MoeExpertLayout::SwigluStandard,
+        },
+        norm_ffn_in,
+        &buckets,
+        out,
+        scratch,
+    )
+}
+
 /// Strictly evaluates a sparse top-`k` `MoE` FFN layer, failing closed on missing router or
 /// selected expert weight tensors rather than falling back to dense stubs.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "MoE FFN dispatch accepts layer geometry, weights, cache, and reusable scratch"
 )]
 pub(crate) fn dispatch_moe_ffn_strict(
@@ -1570,42 +1968,17 @@ pub(crate) fn dispatch_moe_ffn_strict(
         top_k.min(eff_experts),
     );
 
-    let g_stack = format!("blk.{layer}.ffn_gate_exps.weight");
-    let u_stack = format!("blk.{layer}.ffn_up_exps.weight");
-    let d_stack = format!("blk.{layer}.ffn_down_exps.weight");
-
     for &(expert_idx, gate_weight) in &selected {
-        let g_idx = format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight");
-        let g_h1 = format!("model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w1.weight");
-        let g_h2 = format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w1.weight");
-        let u_idx = format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight");
-        let u_h1 = format!("model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w3.weight");
-        let u_h2 = format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w3.weight");
-        let d_idx = format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight");
-        let d_h1 = format!("model.layers.{layer}.block_sparse_moe.experts.{expert_idx}.w2.weight");
-        let d_h2 = format!("model.layers.{layer}.feed_forward.experts.{expert_idx}.w2.weight");
-
-        let g_view = resolve_expert_matrix_strict(
+        let (Some(g_view), u_view, d_view) = resolve_expert_views(
             weights,
-            &[&g_stack],
-            &[&g_idx, &g_h1, &g_h2],
+            layer,
             expert_idx,
             eff_experts,
-        )?;
-        let u_view = resolve_expert_matrix_strict(
-            weights,
-            &[&u_stack],
-            &[&u_idx, &u_h1, &u_h2],
-            expert_idx,
-            eff_experts,
-        )?;
-        let d_view = resolve_expert_matrix_strict(
-            weights,
-            &[&d_stack],
-            &[&d_idx, &d_h1, &d_h2],
-            expert_idx,
-            eff_experts,
-        )?;
+            MoeExpertLayout::SwigluStandard,
+        )?
+        else {
+            unreachable!("SwigluStandard layout always returns a gate tensor view");
+        };
         run_single_swiglu_expert_into(
             &g_view,
             &u_view,
@@ -1626,7 +1999,7 @@ pub(crate) fn router_present(weights: &dyn ModelWeights, layer: usize) -> bool {
     let r_g = format!("blk.{layer}.ffn_gate_inp.weight");
     let r_h1 = format!("model.layers.{layer}.block_sparse_moe.gate.weight");
     let r_h2 = format!("model.layers.{layer}.feed_forward.gate.weight");
-    crate::weights::has_any_tensor(weights, &[&r_g, &r_h1, &r_h2])
+    has_any_tensor(weights, &[&r_g, &r_h1, &r_h2])
 }
 
 #[expect(
@@ -1728,9 +2101,8 @@ where
             max_context_tokens: ctx.n_ctx(),
         });
     }
-    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-    step_fn(tok, pos, ctx.kv_cache_mut(), &mut step_logits)?;
-    ctx.logits_mut().copy_from_slice(&step_logits);
+    let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+    step_fn(tok, pos, kv_cache, step_logits)?;
     let _ = ctx.advance_position(1)?;
     Ok(())
 }

@@ -8,10 +8,11 @@ use jero_kernels_rvv::{rwkv_token_shift_lerp_f32, rwkv7_wkv_delta_rule_step_f32,
 use crate::arena::PingPongRecurrentArena;
 use crate::cache::{
     CachedModelState, cached_is_rwkv7_authoritative_with, cached_optional_f32_with,
-    cached_required_f32_with, model_cache_for,
+    cached_required_f32_with, model_cache_for, with_tls_scratch,
 };
 use crate::dense::{
     finalize_scaled_logits_with_prequant, layernorm_optional_bias, rmsnorm_standard,
+    run_decode_with,
 };
 use crate::weights::{
     PrequantizedInput, add_bias_if_present_strict, embed_token_into, has_any_tensor,
@@ -1481,10 +1482,6 @@ impl ArchRecipe for Rwkv7Recipe {
         is_supported_quant(quant)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "batched RWKV prefill validates prompt/context, initializes arena, runs batched layers, and commits atomically"
-    )]
     fn prefill_step(
         &self,
         ctx: &mut ExecutionContext<'_>,
@@ -1525,26 +1522,19 @@ impl ArchRecipe for Rwkv7Recipe {
             has_any_tensor(weights, AUTHORITATIVE_PROBE_NAMES)
         });
         let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
         let mut scratch = RwkvScratch::default();
 
         if seq_len == 1 {
-            let mut step_logits = if compute_logits && logits_len > 0 {
-                vec![0.0_f32; logits_len]
-            } else {
-                Vec::new()
-            };
+            let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+            let step_logits = if compute_logits { logits_buf } else { &mut [] };
             self.execute_single_token(
                 prompt[0],
                 start_pos,
-                &mut step_logits,
-                ctx.kv_cache_mut(),
+                step_logits,
+                kv_cache,
                 weights,
                 &mut scratch,
             )?;
-            if compute_logits && logits_len > 0 {
-                ctx.logits_mut().copy_from_slice(&step_logits);
-            }
             let _ = ctx.advance_position(1)?;
             return Ok(());
         }
@@ -1564,7 +1554,9 @@ impl ArchRecipe for Rwkv7Recipe {
         } else {
             Vec::new()
         };
-        let mut arena = PingPongRecurrentArena::open(ctx.kv_cache_mut(), num_layers, slot_floats);
+        let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+        let logits_len = final_logits.len();
+        let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
         for layer in 0..num_layers {
             arena.read_slot(layer, &mut slot_buf[..slot_floats]);
             self.execute_prefill_layer(
@@ -1582,7 +1574,6 @@ impl ArchRecipe for Rwkv7Recipe {
 
         let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
         if compute_logits && logits_len > 0 {
-            let mut step_logits = vec![0.0_f32; logits_len];
             let last_range = (seq_len - 1) * hidden_dim..seq_len * hidden_dim;
             finalize_scaled_logits_with_prequant(
                 cache,
@@ -1590,16 +1581,13 @@ impl ArchRecipe for Rwkv7Recipe {
                 self.rms_eps,
                 1.0,
                 authoritative,
-                &mut step_logits,
+                final_logits,
                 weights,
                 &mut scratch.norm_final[..hidden_dim],
                 &mut scratch.prequant,
             )?;
-            arena.commit(step_num);
-            ctx.logits_mut().copy_from_slice(&step_logits);
-        } else {
-            arena.commit(step_num);
         }
+        arena.commit(step_num);
 
         let _ = ctx.advance_position(seq_len)?;
         Ok(())
@@ -1610,31 +1598,15 @@ impl ArchRecipe for Rwkv7Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let tok = ctx
-            .decode_token()
-            .ok_or_else(|| K3Error::CapabilityMismatch {
-                architecture: self.architecture.to_owned(),
-                reason: "decode_step called without a staged decode token".to_owned(),
-            })?;
-        let pos = ctx.position();
-        if pos >= ctx.n_ctx() {
-            return Err(K3Error::ContextLengthExceeded {
-                requested_tokens: pos.saturating_add(1),
-                max_context_tokens: ctx.n_ctx(),
-            });
-        }
-        let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-        let mut scratch = RwkvScratch::default();
-        self.execute_single_token(
-            tok,
-            pos,
-            &mut step_logits,
-            ctx.kv_cache_mut(),
-            weights,
-            &mut scratch,
-        )?;
-        ctx.logits_mut().copy_from_slice(&step_logits);
-        let _ = ctx.advance_position(1)?;
-        Ok(())
+        with_tls_scratch(&RWKV_DECODE_SCRATCH, |scratch| {
+            run_decode_with(ctx, self.architecture, |tok, pos, kv, logits| {
+                self.execute_single_token(tok, pos, logits, kv, weights, scratch)
+            })
+        })
     }
+}
+
+std::thread_local! {
+    static RWKV_DECODE_SCRATCH: std::cell::RefCell<Option<RwkvScratch>> =
+        const { std::cell::RefCell::new(None) };
 }

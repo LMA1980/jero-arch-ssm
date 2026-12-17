@@ -251,11 +251,30 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
 #[derive(Debug, Default)]
 pub(crate) struct PrequantizedInput {
     inner: PreQuantizedInput,
+    validated_batch: bool,
 }
 
 impl PrequantizedInput {
     pub(crate) fn reset(&mut self) {
         self.inner.begin_batch(0, 0);
+        self.validated_batch = false;
+    }
+
+    fn ensure_finite_inputs(
+        &mut self,
+        weights: &TensorView<'_>,
+        inputs: &[f32],
+    ) -> Result<(), K3Error> {
+        if !self.validated_batch {
+            if inputs.iter().any(|v| !v.is_finite()) {
+                return Err(tensor_bounds_err(
+                    weights,
+                    "matvec input activation contains non-finite scalar",
+                ));
+            }
+            self.validated_batch = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn matvec(
@@ -270,12 +289,7 @@ impl PrequantizedInput {
                 "matvec output and input slices cannot be empty",
             ));
         }
-        if input.iter().any(|v| !v.is_finite()) {
-            return Err(tensor_bounds_err(
-                weights,
-                "matvec input activation contains non-finite scalar",
-            ));
-        }
+        self.ensure_finite_inputs(weights, input)?;
         ensure_matvec_quant_supported(weights)?;
         if weights.quant() == QuantType::F32 {
             matvec_f32_parallel(out, weights, input)
@@ -295,6 +309,13 @@ impl PrequantizedInput {
         if m == 1 {
             return self.matvec(out, weights, inputs);
         }
+        if out.is_empty() || inputs.is_empty() {
+            return Err(tensor_bounds_err(
+                weights,
+                "matmul_batch output and input slices cannot be empty",
+            ));
+        }
+        self.ensure_finite_inputs(weights, inputs)?;
         if weights.shape().len() == 2 && weights.quant() != QuantType::F32 {
             matmul_prequant_q8_parallel(out, weights, inputs, &mut self.inner, m)
         } else if weights.shape().len() == 2 && weights.quant() == QuantType::F32 {
@@ -436,7 +457,7 @@ pub(crate) fn decode_tensor_f32(
     Ok(out)
 }
 
-fn validate_projection_view(
+pub(crate) fn validate_projection_view(
     view: &TensorView<'_>,
     out_len: usize,
     in_len: usize,
@@ -570,15 +591,6 @@ pub(crate) fn matmul_linear_batch_strict_with_prequant(
             reason: format!(
                 "batched linear buffer length mismatch: m={m}, in_len={in_len}, out_len={out_len}"
             ),
-        });
-    }
-    if inputs.iter().any(|v| !v.is_finite()) {
-        return Err(K3Error::TensorBoundsError {
-            tensor_name: candidates.first().copied().unwrap_or("linear").to_owned(),
-            offset: 0,
-            byte_len: size_of_val(inputs),
-            buffer_len: size_of_val(inputs),
-            reason: "batched linear input contains non-finite scalar".to_owned(),
         });
     }
 

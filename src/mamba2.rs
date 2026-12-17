@@ -7,6 +7,8 @@ use jero_kernels_rvv::{
     mamba2_conv1d_silu_chunk_f32, mamba2_conv1d_silu_step, mamba2_ssd_chunk_scan_f32,
     mamba2_ssd_state_step_f32, silu_scalar_f32, softplus_f32,
 };
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 use crate::arena::PingPongRecurrentArena;
 use crate::cache::{
@@ -308,6 +310,8 @@ pub(crate) fn apply_grouped_ssm_norm(
 /// Reusable scratch buffers for Mamba-1 and Mamba-2 single-token and batched execution.
 #[derive(Debug, Default)]
 pub(crate) struct MambaScratch {
+    pub(crate) hidden: Vec<f32>,
+    pub(crate) normed: Vec<f32>,
     pub(crate) in_proj: Vec<f32>,
     pub(crate) z_seq: Vec<f32>,
     pub(crate) xbc_seq: Vec<f32>,
@@ -590,6 +594,46 @@ pub(crate) fn run_mamba2_layer_step(
     Ok(())
 }
 
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-channel Mamba-1 diagonal state update shared by sequential and parallel scans"
+)]
+fn mamba1_update_channel(
+    s_row: &mut [f32],
+    a_row: &[f32],
+    x_val: f32,
+    dt_raw: f32,
+    dt_bias: f32,
+    b_vec: &[f32],
+    c_vec: &[f32],
+    d_skip: f32,
+    z_val: f32,
+) -> f32 {
+    let dt = softplus_f32(dt_raw + dt_bias);
+    let dx = dt * x_val;
+    let mut y = d_skip * x_val;
+    for ((s, &a), (&b, &c)) in s_row
+        .iter_mut()
+        .zip(a_row.iter())
+        .zip(b_vec.iter().zip(c_vec.iter()))
+    {
+        let decay = (dt * a).exp();
+        let s_new = *s * decay + dx * b;
+        *s = s_new;
+        y += s_new * c;
+    }
+    y * silu_scalar_f32(z_val)
+}
+
+#[cfg(not(miri))]
+#[derive(Clone, Copy)]
+struct DisjointSsmYOut {
+    ptr: usize,
+    seq_len: usize,
+    d_inner: usize,
+}
+
 /// Runs one Mamba-1 layer step (`in_proj` `[x, z]`, `conv1d`, `ssm_x` -> `[dt_low, B, C]`, `ssm_dt`,
 /// `[d_inner, d_state]` diagonal scan, `ssm_out`).
 #[expect(
@@ -610,21 +654,51 @@ fn mamba1_state_step_f32(
     d_inner: usize,
     d_state: usize,
 ) {
-    for p in 0..d_inner {
-        let dt_arg = dt_raw[p] + dt_bias.map_or(0.0_f32, |b| b[p]);
-        let dt = softplus_f32(dt_arg);
-        let x_val = x_conv[p];
-        let dx = dt * x_val;
+    #[cfg(not(miri))]
+    {
+        const CHANNELS_PER_TASK: usize = 64;
+        if d_inner >= 256 && rayon::current_num_threads() > 1 {
+            ssm_state
+                .par_chunks_mut(CHANNELS_PER_TASK * d_state)
+                .zip(out.par_chunks_mut(CHANNELS_PER_TASK))
+                .enumerate()
+                .for_each(|(chunk_idx, (s_chunk, out_chunk))| {
+                    let p_base = chunk_idx * CHANNELS_PER_TASK;
+                    for (local_p, out_slot) in out_chunk.iter_mut().enumerate() {
+                        let p = p_base + local_p;
+                        let s_row = &mut s_chunk[local_p * d_state..(local_p + 1) * d_state];
+                        let a_row = &a_neg[p * d_state..(p + 1) * d_state];
+                        *out_slot = mamba1_update_channel(
+                            s_row,
+                            a_row,
+                            x_conv[p],
+                            dt_raw[p],
+                            dt_bias.map_or(0.0_f32, |b| b[p]),
+                            b_vec,
+                            c_vec,
+                            d_skip[p],
+                            z_gate[p],
+                        );
+                    }
+                });
+            return;
+        }
+    }
+
+    for (p, out_slot) in out.iter_mut().enumerate().take(d_inner) {
         let s_row = &mut ssm_state[p * d_state..(p + 1) * d_state];
         let a_row = &a_neg[p * d_state..(p + 1) * d_state];
-        let mut y = d_skip[p] * x_val;
-        for n in 0..d_state {
-            let decay = (dt * a_row[n]).exp();
-            let s_new = s_row[n] * decay + dx * b_vec[n];
-            s_row[n] = s_new;
-            y += s_new * c_vec[n];
-        }
-        out[p] = y * silu_scalar_f32(z_gate[p]);
+        *out_slot = mamba1_update_channel(
+            s_row,
+            a_row,
+            x_conv[p],
+            dt_raw[p],
+            dt_bias.map_or(0.0_f32, |b| b[p]),
+            b_vec,
+            c_vec,
+            d_skip[p],
+            z_gate[p],
+        );
     }
 }
 
@@ -1141,22 +1215,83 @@ impl Mamba2Recipe {
         )?;
 
         scratch.ssm_y.resize(seq_len * d_inner, 0.0);
-        for t in 0..seq_len {
-            let xp = &scratch.x_proj_seq[t * x_proj_dim..(t + 1) * x_proj_dim];
-            mamba1_state_step_f32(
-                ssm_state,
-                &mut scratch.ssm_y[t * d_inner..(t + 1) * d_inner],
-                &scratch.conv_out[t * d_inner..(t + 1) * d_inner],
-                &scratch.dt_seq[t * d_inner..(t + 1) * d_inner],
-                params.dt_bias.as_deref(),
-                &params.a_neg,
-                &xp[dt_rank..dt_rank + d_state],
-                &xp[dt_rank + d_state..x_proj_dim],
-                &params.d_skip,
-                &scratch.z_seq[t * d_inner..(t + 1) * d_inner],
+        #[cfg(not(miri))]
+        let ran_parallel_scan = if d_inner >= 256 && rayon::current_num_threads() > 1 {
+            const CHANNELS_PER_TASK: usize = 64;
+            let y_out = DisjointSsmYOut {
+                ptr: scratch.ssm_y.as_mut_ptr() as usize,
+                seq_len,
                 d_inner,
-                d_state,
-            );
+            };
+            let dt_bias = params.dt_bias.as_deref();
+            let a_neg = &params.a_neg;
+            let d_skip = &params.d_skip;
+            let conv_out = &scratch.conv_out[..seq_len * d_inner];
+            let dt_seq = &scratch.dt_seq[..seq_len * d_inner];
+            let x_proj_seq = &scratch.x_proj_seq[..seq_len * x_proj_dim];
+            let z_seq = &scratch.z_seq[..seq_len * d_inner];
+            ssm_state
+                .par_chunks_mut(CHANNELS_PER_TASK * d_state)
+                .enumerate()
+                .for_each(|(chunk_idx, s_chunk)| {
+                    let desc = y_out;
+                    let p_base = chunk_idx * CHANNELS_PER_TASK;
+                    let chunk_channels = s_chunk.len() / d_state;
+                    let y_base = desc.ptr as *mut f32;
+                    for t in 0..desc.seq_len {
+                        let xp = &x_proj_seq[t * x_proj_dim..(t + 1) * x_proj_dim];
+                        let b_vec = &xp[dt_rank..dt_rank + d_state];
+                        let c_vec = &xp[dt_rank + d_state..x_proj_dim];
+                        let t_off = t * desc.d_inner;
+                        for local_p in 0..chunk_channels {
+                            let p = p_base + local_p;
+                            let s_row = &mut s_chunk[local_p * d_state..(local_p + 1) * d_state];
+                            let a_row = &a_neg[p * d_state..(p + 1) * d_state];
+                            let y_val = mamba1_update_channel(
+                                s_row,
+                                a_row,
+                                conv_out[t_off + p],
+                                dt_seq[t_off + p],
+                                dt_bias.map_or(0.0_f32, |b| b[p]),
+                                b_vec,
+                                c_vec,
+                                d_skip[p],
+                                z_seq[t_off + p],
+                            );
+                            // SAFETY: Each `p = p_base + local_p` in `0..d_inner` is owned exclusively
+                            // by this Rayon worker across all `0..desc.seq_len` steps, and
+                            // `t * d_inner + p < seq_len * d_inner` is strictly in bounds of `scratch.ssm_y`.
+                            unsafe {
+                                *y_base.add(t_off + p) = y_val;
+                            }
+                        }
+                    }
+                });
+            true
+        } else {
+            false
+        };
+        #[cfg(miri)]
+        let ran_parallel_scan = false;
+
+        if !ran_parallel_scan {
+            for t in 0..seq_len {
+                let xp = &scratch.x_proj_seq[t * x_proj_dim..(t + 1) * x_proj_dim];
+                mamba1_state_step_f32(
+                    ssm_state,
+                    &mut scratch.ssm_y[t * d_inner..(t + 1) * d_inner],
+                    &scratch.conv_out[t * d_inner..(t + 1) * d_inner],
+                    &scratch.dt_seq[t * d_inner..(t + 1) * d_inner],
+                    params.dt_bias.as_deref(),
+                    &params.a_neg,
+                    &xp[dt_rank..dt_rank + d_state],
+                    &xp[dt_rank + d_state..x_proj_dim],
+                    &params.d_skip,
+                    &scratch.z_seq[t * d_inner..(t + 1) * d_inner],
+                    d_inner,
+                    d_state,
+                );
+            }
         }
 
         scratch.out_proj.resize(seq_len * hidden_dim, 0.0);
@@ -1239,24 +1374,17 @@ impl Mamba2Recipe {
         weights: &dyn ModelWeights,
         scratch: &mut MambaScratch,
     ) -> Result<(), K3Error> {
-        let logits_len = ctx.logits().len();
         let compute_logits = ctx.compute_logits();
-        let mut step_logits = if compute_logits && logits_len > 0 {
-            vec![0.0_f32; logits_len]
-        } else {
-            Vec::new()
-        };
+        let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+        let step_logits = if compute_logits { logits_buf } else { &mut [] };
         self.execute_single_token(
             cache,
             (tok, start_pos),
-            &mut step_logits,
-            ctx.kv_cache_mut(),
+            step_logits,
+            kv_cache,
             weights,
             scratch,
         )?;
-        if compute_logits && logits_len > 0 {
-            ctx.logits_mut().copy_from_slice(&step_logits);
-        }
         let _ = ctx.advance_position(1)?;
         Ok(())
     }
@@ -1295,9 +1423,10 @@ impl Mamba2Recipe {
         let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
         scratch.slot_buf.resize(slot_floats, 0.0);
         let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
+        let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+        let logits_len = final_logits.len();
         let mut norm_seq = vec![0.0_f32; seq_len * hidden_dim];
-        let mut arena = PingPongRecurrentArena::open(ctx.kv_cache_mut(), num_layers, slot_floats);
+        let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
 
         for layer in 0..num_layers {
             if is_mamba1 {
@@ -1327,7 +1456,6 @@ impl Mamba2Recipe {
 
         let step_num = u32::try_from(end_pos).unwrap_or(u32::MAX);
         if compute_logits && logits_len > 0 {
-            let mut final_logits = vec![0.0_f32; logits_len];
             let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
             finalize_scaled_logits(
                 cache,
@@ -1335,16 +1463,86 @@ impl Mamba2Recipe {
                 self.rms_eps,
                 1.0,
                 false,
-                &mut final_logits,
+                final_logits,
                 weights,
                 &mut norm_seq[..hidden_dim],
             )?;
-            arena.commit(step_num);
-            ctx.logits_mut().copy_from_slice(&final_logits);
-        } else {
-            arena.commit(step_num);
         }
+        arena.commit(step_num);
         let _ = ctx.advance_position(seq_len)?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-token recurrent layer loop shared with take/restore scratch guard"
+    )]
+    fn run_single_token_layers(
+        &self,
+        cache: Option<&CachedModelState>,
+        num_layers: usize,
+        is_mamba1: bool,
+        hidden: &mut [f32],
+        normed: &mut [f32],
+        slot_buf: &mut [f32],
+        logits: &mut [f32],
+        arena: &mut PingPongRecurrentArena<'_>,
+        weights: &dyn ModelWeights,
+        scratch: &mut MambaScratch,
+    ) -> Result<(), K3Error> {
+        let (hidden_dim, d_inner, d_conv, d_state, n_heads, head_dim, n_groups) =
+            self.effective_dims();
+        for layer in 0..num_layers {
+            let norm_w = read_ssm_input_norm(cache, weights, layer, hidden_dim)?;
+            rmsnorm_standard(normed, hidden, &norm_w, self.rms_eps)?;
+            arena.read_slot(layer, slot_buf);
+            if is_mamba1 {
+                let conv_elems = d_inner * (d_conv - 1);
+                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
+                let ssm_state = &mut ssm_rest[..d_inner * d_state];
+                run_mamba1_layer_step(
+                    cache, layer, normed, hidden, conv_state, ssm_state, d_inner, d_conv, d_state,
+                    weights, scratch,
+                )?;
+            } else {
+                let p = load_mamba2_layer_params(
+                    cache, weights, layer, d_inner, d_conv, d_state, n_heads, n_groups,
+                )?;
+                let conv_elems = p.conv_channels * (d_conv - 1);
+                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
+                let ssm_state = &mut ssm_rest[..d_inner * d_state];
+                run_mamba2_layer_step(
+                    cache,
+                    layer,
+                    normed,
+                    hidden,
+                    conv_state,
+                    ssm_state,
+                    d_inner,
+                    d_conv,
+                    d_state,
+                    n_heads,
+                    head_dim,
+                    n_groups,
+                    self.rms_eps,
+                    weights,
+                    scratch,
+                )?;
+            }
+            arena.write_staging_slot(layer, slot_buf);
+        }
+        if !logits.is_empty() {
+            finalize_scaled_logits(
+                cache,
+                hidden,
+                self.rms_eps,
+                1.0,
+                false,
+                logits,
+                weights,
+                normed,
+            )?;
+        }
         Ok(())
     }
 
@@ -1358,7 +1556,7 @@ impl Mamba2Recipe {
         scratch: &mut MambaScratch,
     ) -> Result<(), K3Error> {
         let (tok, pos) = step;
-        let (hidden_dim, d_inner, d_conv, d_state, n_heads, head_dim, n_groups) =
+        let (hidden_dim, d_inner, d_conv, d_state, n_heads, _head_dim, n_groups) =
             self.effective_dims();
         let num_layers = self.num_layers.max(1);
         let is_mamba1 = self.detect_mamba1(cache, weights);
@@ -1372,90 +1570,44 @@ impl Mamba2Recipe {
         };
         let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
 
-        let mut hidden = vec![0.0_f32; hidden_dim];
-        embed_token_into(tok, hidden_dim, weights, &mut hidden)?;
+        scratch.hidden.resize(hidden_dim, 0.0);
+        let mut hidden = std::mem::take(&mut scratch.hidden);
+        if let Err(err) = embed_token_into(tok, hidden_dim, weights, &mut hidden) {
+            scratch.hidden = hidden;
+            return Err(err);
+        }
         scratch.slot_buf.resize(slot_floats, 0.0);
         let mut slot_buf = std::mem::take(&mut scratch.slot_buf);
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
-        let mut normed = vec![0.0_f32; hidden_dim];
+        scratch.normed.resize(hidden_dim, 0.0);
+        let mut normed = std::mem::take(&mut scratch.normed);
 
-        for layer in 0..num_layers {
-            let norm_w = read_ssm_input_norm(cache, weights, layer, hidden_dim)?;
-            rmsnorm_standard(&mut normed, &hidden, &norm_w, self.rms_eps)?;
-
-            arena.read_slot(layer, &mut slot_buf);
-            let step_res = if is_mamba1 {
-                let conv_elems = d_inner * (d_conv - 1);
-                let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
-                let ssm_state = &mut ssm_rest[..d_inner * d_state];
-                run_mamba1_layer_step(
-                    cache,
-                    layer,
-                    &normed,
-                    &mut hidden,
-                    conv_state,
-                    ssm_state,
-                    d_inner,
-                    d_conv,
-                    d_state,
-                    weights,
-                    scratch,
-                )
-            } else {
-                let params = load_mamba2_layer_params(
-                    cache, weights, layer, d_inner, d_conv, d_state, n_heads, n_groups,
-                );
-                match params {
-                    Ok(p) => {
-                        let conv_elems = p.conv_channels * (d_conv - 1);
-                        let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
-                        let ssm_state = &mut ssm_rest[..d_inner * d_state];
-                        run_mamba2_layer_step(
-                            cache,
-                            layer,
-                            &normed,
-                            &mut hidden,
-                            conv_state,
-                            ssm_state,
-                            d_inner,
-                            d_conv,
-                            d_state,
-                            n_heads,
-                            head_dim,
-                            n_groups,
-                            self.rms_eps,
-                            weights,
-                            scratch,
-                        )
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            if let Err(err) = step_res {
-                scratch.slot_buf = slot_buf;
-                return Err(err);
-            }
-            arena.write_staging_slot(layer, &slot_buf);
-        }
+        let res = self.run_single_token_layers(
+            cache,
+            num_layers,
+            is_mamba1,
+            &mut hidden,
+            &mut normed,
+            &mut slot_buf,
+            logits,
+            &mut arena,
+            weights,
+            scratch,
+        );
+        scratch.hidden = hidden;
         scratch.slot_buf = slot_buf;
-
-        if !logits.is_empty() {
-            finalize_scaled_logits(
-                cache,
-                &hidden,
-                self.rms_eps,
-                1.0,
-                false,
-                logits,
-                weights,
-                &mut normed,
-            )?;
-        }
+        scratch.normed = normed;
+        res?;
 
         let step_num = u32::try_from(pos + 1).unwrap_or(u32::MAX);
         arena.commit(step_num);
         Ok(())
     }
+}
+
+std::thread_local! {
+    static MAMBA_DECODE_SCRATCH: std::cell::RefCell<Option<MambaScratch>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl ArchRecipe for Mamba2Recipe {
@@ -1486,9 +1638,18 @@ impl ArchRecipe for Mamba2Recipe {
     ) -> Result<(), K3Error> {
         let cache_arc = model_cache_for(weights);
         let cache = cache_arc.as_deref();
-        let mut scratch = MambaScratch::default();
-        run_decode_with(ctx, self.architecture, |tok, pos, kv, logits| {
+        let mut scratch = MAMBA_DECODE_SCRATCH
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        let res = run_decode_with(ctx, self.architecture, |tok, pos, kv, logits| {
             self.execute_single_token(cache, (tok, pos), logits, kv, weights, &mut scratch)
-        })
+        });
+        MAMBA_DECODE_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(scratch);
+            }
+        });
+        res
     }
 }

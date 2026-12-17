@@ -6,7 +6,7 @@ use jero_kernels_rvv::RopeType;
 
 use crate::cache::{
     CachedLayerFlags, CachedModelState, cached_layer_flags_with, cached_required_f32_with,
-    model_cache_for,
+    model_cache_for, with_tls_scratch,
 };
 use crate::dense::{
     DenseAttnLayerSpec, DenseScratch, even_head_dim, finalize_scaled_logits_with_prequant,
@@ -274,26 +274,19 @@ impl GraniteRecipe {
         let mut scratch = DenseScratch::default();
 
         if seq_len == 1 {
-            let logits_len = ctx.logits().len();
             let compute_logits = ctx.compute_logits();
-            let mut step_logits = if compute_logits && logits_len > 0 {
-                vec![0.0_f32; logits_len]
-            } else {
-                Vec::new()
-            };
+            let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+            let step_logits = if compute_logits { logits_buf } else { &mut [] };
             self.execute_single_token(
                 cache,
                 prompt[0],
                 start_pos,
                 end_pos,
-                &mut step_logits,
-                ctx.kv_cache_mut(),
+                step_logits,
+                kv_cache,
                 weights,
                 &mut scratch,
             )?;
-            if compute_logits && logits_len > 0 {
-                ctx.logits_mut().copy_from_slice(&step_logits);
-            }
             let _ = ctx.advance_position(1)?;
             return Ok(());
         }
@@ -333,15 +326,15 @@ impl GraniteRecipe {
         };
 
         let compute_logits = ctx.compute_logits();
-        let logits_len = ctx.logits().len();
-        let layer_stride = ctx.kv_cache().len() / num_layers;
+        let (final_logits, kv_slice, _) = ctx.buffers_and_scratch_mut();
+        let logits_len = final_logits.len();
+        let layer_stride = kv_slice.len() / num_layers;
         let mut norm_ffn_seq = vec![0.0_f32; seq_len * hidden_dim];
 
         for layer in 0..num_layers {
             let flags = Self::layer_flags(cache, weights, layer);
             let mut layer_spec = base_spec;
             layer_spec.layer_flags = flags;
-            let kv_slice = ctx.kv_cache_mut();
             let layer_kv = if layer_stride > 0 && (layer + 1) * layer_stride <= kv_slice.len() {
                 &mut kv_slice[layer * layer_stride..(layer + 1) * layer_stride]
             } else {
@@ -402,7 +395,6 @@ impl GraniteRecipe {
         }
 
         if compute_logits && logits_len > 0 {
-            let mut final_logits = vec![0.0_f32; logits_len];
             let last_hidden = &h_seq[(seq_len - 1) * hidden_dim..];
             finalize_scaled_logits_with_prequant(
                 cache,
@@ -410,17 +402,21 @@ impl GraniteRecipe {
                 self.rms_eps,
                 self.logit_scale,
                 false,
-                &mut final_logits,
+                final_logits,
                 weights,
                 &mut scratch.norm_hidden[..hidden_dim],
                 &mut scratch.prequant,
             )?;
-            ctx.logits_mut().copy_from_slice(&final_logits);
         }
 
         let _ = ctx.advance_position(seq_len)?;
         Ok(())
     }
+}
+
+std::thread_local! {
+    static GRANITE_DECODE_SCRATCH: std::cell::RefCell<Option<DenseScratch>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl ArchRecipe for GraniteRecipe {
@@ -447,9 +443,10 @@ impl ArchRecipe for GraniteRecipe {
     ) -> Result<(), K3Error> {
         let cache_arc = model_cache_for(weights);
         let cache = cache_arc.as_deref();
-        let mut scratch = DenseScratch::default();
-        run_decode_with(ctx, "granite", |tok, pos, kv, logits| {
-            self.execute_single_token(cache, tok, pos, pos + 1, logits, kv, weights, &mut scratch)
+        with_tls_scratch(&GRANITE_DECODE_SCRATCH, |scratch| {
+            run_decode_with(ctx, "granite", |tok, pos, kv, logits| {
+                self.execute_single_token(cache, tok, pos, pos + 1, logits, kv, weights, scratch)
+            })
         })
     }
 }

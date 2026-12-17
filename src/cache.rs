@@ -487,3 +487,20 @@ pub(crate) fn cached_is_rwkv7_authoritative_with(
     }
     val
 }
+
+pub(crate) fn with_tls_scratch<S: Default, R>(
+    cell_key: &'static std::thread::LocalKey<std::cell::RefCell<Option<S>>>,
+    f: impl FnOnce(&mut S) -> R,
+) -> R {
+    let mut scratch = cell_key
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    let res = f(&mut scratch);
+    cell_key.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(scratch);
+        }
+    });
+    res
+}
