@@ -197,6 +197,23 @@ impl CachedLayerFlags {
 
 type Mamba1CacheKey = (usize, usize, usize, usize);
 type Mamba2CacheKey = (usize, usize, usize, usize, usize, usize);
+type ShortConvCacheKey = (usize, usize, usize);
+
+#[derive(Debug)]
+pub(crate) struct ShortConvLayerParams {
+    pub(crate) norm_w: Arc<[f32]>,
+    pub(crate) conv_weight: Arc<[f32]>,
+    pub(crate) conv_bias: Option<Arc<[f32]>>,
+    pub(crate) in_proj_name: String,
+    pub(crate) out_proj_name: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct RwkvCmLayerNames {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) rec: Option<String>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct CachedModelState {
@@ -204,8 +221,12 @@ pub(crate) struct CachedModelState {
     mamba_a_neg: RwLock<HashMap<String, Arc<[f32]>>>,
     layer_flags: RwLock<HashMap<usize, CachedLayerFlags>>,
     ssm_input_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
+    ffn_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
+    shortconv_layers: RwLock<HashMap<ShortConvCacheKey, Arc<ShortConvLayerParams>>>,
     mamba1_layers: RwLock<HashMap<Mamba1CacheKey, Arc<Mamba1LayerParams>>>,
     mamba2_layers: RwLock<HashMap<Mamba2CacheKey, Arc<Mamba2LayerParams>>>,
+    mamba2_max_conv_channels: RwLock<Option<usize>>,
+    rwkv_cm_names: RwLock<HashMap<usize, Arc<RwkvCmLayerNames>>>,
     ssm_heads_hint: RwLock<Option<usize>>,
     is_mamba1: RwLock<Option<bool>>,
     is_rwkv7_authoritative: RwLock<Option<bool>>,
@@ -489,6 +510,85 @@ pub(crate) fn cached_is_rwkv7_authoritative_with(
         *guard = Some(val);
     }
     val
+}
+
+pub(crate) fn cached_ffn_norm_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    compute: impl FnOnce() -> Result<Arc<[f32]>, K3Error>,
+) -> Result<Arc<[f32]>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.ffn_norms.read()
+        && let Some(norm) = guard.get(&layer)
+    {
+        return Ok(Arc::clone(norm));
+    }
+    let norm = compute()?;
+    if let Ok(mut guard) = state.ffn_norms.write() {
+        guard.insert(layer, Arc::clone(&norm));
+    }
+    Ok(norm)
+}
+
+pub(crate) fn cached_shortconv_layer_with(
+    cache: Option<&CachedModelState>,
+    key: ShortConvCacheKey,
+    compute: impl FnOnce() -> Result<Arc<ShortConvLayerParams>, K3Error>,
+) -> Result<Arc<ShortConvLayerParams>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.shortconv_layers.read()
+        && let Some(params) = guard.get(&key)
+    {
+        return Ok(Arc::clone(params));
+    }
+    let params = compute()?;
+    if let Ok(mut guard) = state.shortconv_layers.write() {
+        guard.insert(key, Arc::clone(&params));
+    }
+    Ok(params)
+}
+
+pub(crate) fn cached_mamba2_max_conv_channels_with(
+    cache: Option<&CachedModelState>,
+    compute: impl FnOnce() -> usize,
+) -> usize {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.mamba2_max_conv_channels.read()
+        && let Some(val) = *guard
+    {
+        return val;
+    }
+    let val = compute();
+    if let Ok(mut guard) = state.mamba2_max_conv_channels.write() {
+        *guard = Some(val);
+    }
+    val
+}
+
+pub(crate) fn cached_rwkv_cm_names_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    compute: impl FnOnce() -> Result<Arc<RwkvCmLayerNames>, K3Error>,
+) -> Result<Arc<RwkvCmLayerNames>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.rwkv_cm_names.read()
+        && let Some(names) = guard.get(&layer)
+    {
+        return Ok(Arc::clone(names));
+    }
+    let names = compute()?;
+    if let Ok(mut guard) = state.rwkv_cm_names.write() {
+        guard.insert(layer, Arc::clone(&names));
+    }
+    Ok(names)
 }
 
 pub(crate) fn with_tls_scratch<S: Default, R>(

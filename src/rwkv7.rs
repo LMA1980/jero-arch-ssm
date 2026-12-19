@@ -7,8 +7,9 @@ use jero_kernels_rvv::{rwkv_token_shift_lerp_f32, rwkv7_wkv_delta_rule_step_f32,
 
 use crate::arena::PingPongRecurrentArena;
 use crate::cache::{
-    CachedModelState, cached_is_rwkv7_authoritative_with, cached_optional_f32_with,
-    cached_required_f32_with, model_cache_for, with_tls_scratch,
+    CachedModelState, RwkvCmLayerNames, cached_is_rwkv7_authoritative_with,
+    cached_optional_f32_with, cached_required_f32_with, cached_rwkv_cm_names_with, model_cache_for,
+    with_tls_scratch,
 };
 use crate::dense::{
     finalize_scaled_logits_with_prequant, layernorm_optional_bias, rmsnorm_standard,
@@ -17,7 +18,8 @@ use crate::dense::{
 use crate::weights::{
     PrequantizedInput, add_bias_if_present_strict, embed_token_into, has_any_tensor,
     is_supported_quant, matmul_linear_batch_strict, project_linear_into,
-    project_linear_into_with_prequant, resolve_optional_tensor, tensor_bounds_err,
+    project_linear_into_with_prequant, project_named_into_with_prequant, resolve_optional_tensor,
+    resolve_required_tensor, tensor_bounds_err,
 };
 
 const RWKV7_DECAY_SCALE: f32 = -0.606_530_66;
@@ -74,6 +76,7 @@ struct RwkvScratch {
     lora_tmp: Vec<f32>,
     lora_out: Vec<f32>,
     norm_final: Vec<f32>,
+    slot_buf: Vec<f32>,
     prequant: PrequantizedInput,
 }
 
@@ -1024,10 +1027,12 @@ impl Rwkv7Recipe {
 
         let out_g = format!("blk.{layer}.time_mix_output.weight");
         let out_hf = format!("rwkv.blocks.{layer}.att.output.weight");
-        project_linear_into(
+        scratch.prequant.reset();
+        project_linear_into_with_prequant(
             weights,
             &[&out_g, &out_hf],
             &scratch.wkv_out[..vec_dim],
+            &mut scratch.prequant,
             &mut scratch.tm_out[..hidden_dim],
         )?;
         for (h, &o) in scratch.hidden[..hidden_dim]
@@ -1125,46 +1130,69 @@ impl Rwkv7Recipe {
         )?;
         prev_chan_shift.copy_from_slice(&scratch.x_norm[..hidden_dim]);
 
-        let key_g1 = format!("blk.{layer}.channel_mix_key.weight");
-        let key_g2 = format!("blk.{layer}.ffn_key.weight");
-        let key_hf = format!("rwkv.blocks.{layer}.ffn.key.weight");
-        let val_g1 = format!("blk.{layer}.channel_mix_value.weight");
-        let val_g2 = format!("blk.{layer}.ffn_value.weight");
-        let val_hf = format!("rwkv.blocks.{layer}.ffn.value.weight");
+        let cm_names = cached_rwkv_cm_names_with(cache, layer, || {
+            let key_g1 = format!("blk.{layer}.channel_mix_key.weight");
+            let key_g2 = format!("blk.{layer}.ffn_key.weight");
+            let key_hf = format!("rwkv.blocks.{layer}.ffn.key.weight");
+            let key_name = resolve_required_tensor(weights, &[&key_g1, &key_g2, &key_hf])?
+                .name()
+                .to_owned();
+            let val_g1 = format!("blk.{layer}.channel_mix_value.weight");
+            let val_g2 = format!("blk.{layer}.ffn_value.weight");
+            let val_hf = format!("rwkv.blocks.{layer}.ffn.value.weight");
+            let value_name = resolve_required_tensor(weights, &[&val_g1, &val_g2, &val_hf])?
+                .name()
+                .to_owned();
+            let rec_name = if authoritative {
+                let rec_g = format!("blk.{layer}.channel_mix_receptance.weight");
+                let rec_hf = format!("rwkv.blocks.{layer}.ffn.receptance.weight");
+                resolve_optional_tensor(weights, &[&rec_g, &rec_hf])?.map(|v| v.name().to_owned())
+            } else {
+                None
+            };
+            Ok(Arc::new(RwkvCmLayerNames {
+                key: key_name,
+                value: value_name,
+                rec: rec_name,
+            }))
+        })?;
 
-        project_linear_into(
+        scratch.prequant.reset();
+        project_named_into_with_prequant(
             weights,
-            &[&key_g1, &key_g2, &key_hf],
+            &cm_names.key,
             &scratch.shifted[..hidden_dim],
+            &mut scratch.prequant,
             &mut scratch.cm_k[..ffn_dim],
         )?;
+        if let Some(ref rec_name) = cm_names.rec {
+            project_named_into_with_prequant(
+                weights,
+                rec_name,
+                &scratch.shifted[..hidden_dim],
+                &mut scratch.prequant,
+                &mut scratch.tm_out[..hidden_dim],
+            )?;
+        }
         for k in &mut scratch.cm_k[..ffn_dim] {
             let r = k.max(0.0);
             *k = r * r;
         }
-        project_linear_into(
+        scratch.prequant.reset();
+        project_named_into_with_prequant(
             weights,
-            &[&val_g1, &val_g2, &val_hf],
+            &cm_names.value,
             &scratch.cm_k[..ffn_dim],
+            &mut scratch.prequant,
             &mut scratch.cm_v[..hidden_dim],
         )?;
 
-        if authoritative {
-            let rec_g = format!("blk.{layer}.channel_mix_receptance.weight");
-            let rec_hf = format!("rwkv.blocks.{layer}.ffn.receptance.weight");
-            if resolve_optional_tensor(weights, &[&rec_g, &rec_hf])?.is_some() {
-                project_linear_into(
-                    weights,
-                    &[&rec_g, &rec_hf],
-                    &scratch.shifted[..hidden_dim],
-                    &mut scratch.tm_out[..hidden_dim],
-                )?;
-                for (val, &r_val) in scratch.cm_v[..hidden_dim]
-                    .iter_mut()
-                    .zip(scratch.tm_out[..hidden_dim].iter())
-                {
-                    *val *= sigmoid_f32(r_val);
-                }
+        if cm_names.rec.is_some() {
+            for (val, &r_val) in scratch.cm_v[..hidden_dim]
+                .iter_mut()
+                .zip(scratch.tm_out[..hidden_dim].iter())
+            {
+                *val *= sigmoid_f32(r_val);
             }
         }
 
@@ -1320,50 +1348,56 @@ impl Rwkv7Recipe {
             )?;
         }
 
-        let mut slot_buf = vec![0.0_f32; slot_floats];
+        scratch.slot_buf.resize(slot_floats, 0.0);
+        let mut slot_buf = std::mem::take(&mut scratch.slot_buf);
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
         if pos == 0 {
             arena.reset();
         }
-        for layer in 0..num_layers {
-            arena.read_slot(layer, &mut slot_buf[..slot_floats]);
-            let (prev_both, wkv_state) = slot_buf[..slot_floats].split_at_mut(2 * hidden_dim);
-            let (prev_time_shift, prev_chan_shift) = prev_both.split_at_mut(hidden_dim);
+        let loop_res: Result<(), K3Error> = (|| {
+            for layer in 0..num_layers {
+                arena.read_slot(layer, &mut slot_buf[..slot_floats]);
+                let (prev_both, wkv_state) = slot_buf[..slot_floats].split_at_mut(2 * hidden_dim);
+                let (prev_time_shift, prev_chan_shift) = prev_both.split_at_mut(hidden_dim);
 
-            if authoritative {
-                self.execute_time_mix_authoritative(
+                if authoritative {
+                    self.execute_time_mix_authoritative(
+                        cache,
+                        layer,
+                        n_heads,
+                        head_size,
+                        weights,
+                        prev_time_shift,
+                        wkv_state,
+                        scratch,
+                    )?;
+                } else {
+                    self.execute_time_mix_compat(
+                        cache,
+                        layer,
+                        n_heads,
+                        head_size,
+                        weights,
+                        prev_time_shift,
+                        wkv_state,
+                        scratch,
+                    )?;
+                }
+                self.execute_channel_mix_single(
                     cache,
+                    authoritative,
                     layer,
-                    n_heads,
-                    head_size,
+                    ffn_dim,
                     weights,
-                    prev_time_shift,
-                    wkv_state,
+                    prev_chan_shift,
                     scratch,
                 )?;
-            } else {
-                self.execute_time_mix_compat(
-                    cache,
-                    layer,
-                    n_heads,
-                    head_size,
-                    weights,
-                    prev_time_shift,
-                    wkv_state,
-                    scratch,
-                )?;
+                arena.write_staging_slot(layer, &slot_buf[..slot_floats]);
             }
-            self.execute_channel_mix_single(
-                cache,
-                authoritative,
-                layer,
-                ffn_dim,
-                weights,
-                prev_chan_shift,
-                scratch,
-            )?;
-            arena.write_staging_slot(layer, &slot_buf[..slot_floats]);
-        }
+            Ok(())
+        })();
+        scratch.slot_buf = slot_buf;
+        loop_res?;
 
         if !logits.is_empty() {
             finalize_scaled_logits_with_prequant(

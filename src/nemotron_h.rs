@@ -1039,7 +1039,7 @@ impl NemotronHRecipe {
             hidden_dim,
             latent_down_view
                 .is_some()
-                .then_some(&latent_buf[..seq_len * moe_dim]),
+                .then(|| &latent_buf[..seq_len * moe_dim]),
             norm_in,
             &buckets,
             out,

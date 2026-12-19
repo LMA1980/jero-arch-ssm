@@ -2944,3 +2944,139 @@ fn m11_all_eight_iq_quants_admitted_across_ssm_recipes_and_matvec() {
         assert_parity_slices(&out_any, &out_pq);
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end non-latent nemotron_h_moe regression fixture and parity assertions"
+)]
+fn nemotron_h_moe_non_latent_prefill_and_decode_no_panic() {
+    let hidden = 8_usize;
+    let vocab = 12_usize;
+    let n_experts = 4_usize;
+    let top_k = 2_usize;
+    let exp_ffn = 6_usize;
+    let shexp_ffn = 8_usize;
+
+    let mut w_moe = DeterministicWeights::new();
+    w_moe.fill_pattern("token_embd.weight", &[hidden, vocab], 0.15, 0.02);
+    w_moe.fill_ones("output_norm.weight", hidden);
+    w_moe.fill_pattern("output.weight", &[hidden, vocab], 0.1, 0.015);
+    // Single non-latent MoE layer (no ffn_latent_down / ffn_latent_up tensors).
+    w_moe.fill_ones("blk.0.attn_norm.weight", hidden);
+    w_moe.fill_pattern(
+        "blk.0.ffn_gate_inp.weight",
+        &[hidden, n_experts],
+        0.07,
+        0.02,
+    );
+    w_moe.insert_f32(
+        "blk.0.exp_probs_b.bias",
+        &[n_experts],
+        &[0.2, -0.2, 0.1, -0.1],
+    );
+    w_moe.fill_pattern(
+        "blk.0.ffn_up_exps.weight",
+        &[hidden, exp_ffn, n_experts],
+        0.04,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.0.ffn_down_exps.weight",
+        &[exp_ffn, hidden, n_experts],
+        0.05,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.0.ffn_up_shexp.weight",
+        &[hidden, shexp_ffn],
+        0.04,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.0.ffn_gate_shexp.weight",
+        &[hidden, shexp_ffn],
+        0.03,
+        0.01,
+    );
+    w_moe.fill_pattern(
+        "blk.0.ffn_down_shexp.weight",
+        &[shexp_ffn, hidden],
+        0.05,
+        0.01,
+    );
+
+    let moe_bytes = w_moe.to_populated_gguf_bytes(
+        "nemotron_h_moe",
+        &[
+            ("nemotron_h_moe.block_count", GgufValue::Uint32(1)),
+            (
+                "nemotron_h_moe.embedding_length",
+                GgufValue::Uint32(u32::try_from(hidden).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_count",
+                GgufValue::Uint32(u32::try_from(n_experts).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_used_count",
+                GgufValue::Uint32(u32::try_from(top_k).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_feed_forward_length",
+                GgufValue::Uint32(u32::try_from(exp_ffn).unwrap()),
+            ),
+            (
+                "nemotron_h_moe.expert_shared_feed_forward_length",
+                GgufValue::Uint32(u32::try_from(shexp_ffn).unwrap()),
+            ),
+            ("nemotron_h_moe.expert_weights_norm", GgufValue::Bool(true)),
+            (
+                "nemotron_h_moe.expert_weights_scale",
+                GgufValue::Float32(2.5),
+            ),
+            ("nemotron_h_moe.context_length", GgufValue::Uint32(64)),
+        ],
+    );
+    let gguf = GgufFile::parse(&moe_bytes).expect("parse non-latent nemotron_h_moe gguf");
+    let recipe = NemotronHRecipe::from_gguf(&gguf).expect("hydrate non-latent nemotron_h_moe");
+    assert_eq!(recipe.moe_latent_size, None);
+
+    let mut kv_batch = vec![0.0_f32; 512];
+    let mut logits_batch = vec![0.0_f32; vocab];
+    {
+        let mut ctx =
+            ExecutionContext::new(&[0_u32, 2, 4], 64, &mut logits_batch, &mut kv_batch).unwrap();
+        recipe
+            .prefill_step(&mut ctx, &gguf)
+            .expect("non-latent nemotron_h_moe prefill must not panic");
+    }
+    assert!(logits_batch.iter().all(|v| v.is_finite()));
+
+    let mut kv_seq = vec![0.0_f32; 512];
+    let mut logits_seq = vec![0.0_f32; vocab];
+    for (pos, &tok) in [0_u32, 2, 4].iter().enumerate() {
+        let tok_slice = [tok];
+        let mut ctx = ExecutionContext::new_prefill_chunk(
+            &tok_slice,
+            64,
+            pos,
+            pos == 2,
+            &mut logits_seq,
+            &mut kv_seq,
+        )
+        .unwrap();
+        recipe.prefill_step(&mut ctx, &gguf).unwrap();
+    }
+    assert_parity_slices(&logits_batch, &logits_seq);
+
+    let mut logits_dec = vec![0.0_f32; vocab];
+    let mut ctx_dec =
+        ExecutionContext::new_prefill_chunk(&[6_u32], 64, 3, true, &mut logits_dec, &mut kv_seq)
+            .unwrap();
+    ctx_dec.prepare_decode(6).unwrap();
+    recipe
+        .decode_step(&mut ctx_dec, &gguf)
+        .expect("non-latent nemotron_h_moe decode must not panic");
+    assert!(logits_dec.iter().all(|v| v.is_finite()));
+}

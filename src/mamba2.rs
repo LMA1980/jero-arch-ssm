@@ -13,14 +13,14 @@ use rayon::prelude::*;
 use crate::arena::PingPongRecurrentArena;
 use crate::cache::{
     CachedModelState, cached_is_mamba1_with, cached_mamba_a_neg_with, cached_mamba1_layer_with,
-    cached_mamba2_layer_with, cached_optional_f32_with, cached_required_f32_with,
-    cached_ssm_input_norm_with, model_cache_for,
+    cached_mamba2_layer_with, cached_mamba2_max_conv_channels_with, cached_optional_f32_with,
+    cached_required_f32_with, cached_ssm_input_norm_with, model_cache_for,
 };
 use crate::dense::{finalize_scaled_logits, rmsnorm_standard, run_decode_with};
 use crate::weights::{
     PrequantizedInput, embed_token_into, has_any_tensor, is_supported_quant,
     matmul_linear_batch_strict_with_prequant, project_linear_into_with_prequant,
-    resolve_required_tensor, tensor_bounds_err,
+    project_named_into_with_prequant, resolve_required_tensor, tensor_bounds_err,
 };
 
 #[inline]
@@ -62,6 +62,10 @@ pub(crate) struct Mamba1LayerParams {
     pub(crate) dt_bias: Option<Arc<[f32]>>,
     pub(crate) a_neg: Arc<[f32]>,
     pub(crate) d_skip: Arc<[f32]>,
+    pub(crate) in_proj_name: String,
+    pub(crate) x_proj_name: String,
+    pub(crate) dt_proj_name: String,
+    pub(crate) out_proj_name: String,
 }
 
 pub(crate) fn read_ssm_input_norm(
@@ -268,6 +272,31 @@ fn load_mamba1_layer_params(
             d_inner,
         )?;
 
+        let in_g = format!("blk.{layer}.ssm_in.weight");
+        let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
+        let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
+        let in_proj_name = resolve_required_tensor(weights, &[&in_g, &in_b, &in_m])?
+            .name()
+            .to_owned();
+        let x_g = format!("blk.{layer}.ssm_x.weight");
+        let x_b = format!("backbone.layers.{layer}.mixer.x_proj.weight");
+        let x_m = format!("model.layers.{layer}.mamba.x_proj.weight");
+        let x_proj_name = resolve_required_tensor(weights, &[&x_g, &x_b, &x_m])?
+            .name()
+            .to_owned();
+        let dt_g = format!("blk.{layer}.ssm_dt.weight");
+        let dt_b = format!("backbone.layers.{layer}.mixer.dt_proj.weight");
+        let dt_m = format!("model.layers.{layer}.mamba.dt_proj.weight");
+        let dt_proj_name = resolve_required_tensor(weights, &[&dt_g, &dt_b, &dt_m])?
+            .name()
+            .to_owned();
+        let out_g = format!("blk.{layer}.ssm_out.weight");
+        let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
+        let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
+        let out_proj_name = resolve_required_tensor(weights, &[&out_g, &out_b, &out_m])?
+            .name()
+            .to_owned();
+
         Ok(Arc::new(Mamba1LayerParams {
             dt_rank,
             conv_weight,
@@ -275,6 +304,10 @@ fn load_mamba1_layer_params(
             dt_bias,
             a_neg,
             d_skip,
+            in_proj_name,
+            x_proj_name,
+            dt_proj_name,
+            out_proj_name,
         }))
     })
 }
@@ -660,8 +693,10 @@ fn mamba1_state_step_f32(
 ) {
     #[cfg(not(miri))]
     {
-        const CHANNELS_PER_TASK: usize = 64;
-        if d_inner >= 256 && rayon::current_num_threads() > 1 {
+        // Only fan out across rayon workers when the diagonal state scan is large enough to
+        // amortize per-layer barrier overhead (`mamba-2.8b-hf` has 81,920 floats/layer).
+        const CHANNELS_PER_TASK: usize = 256;
+        if d_inner.saturating_mul(d_state) >= 524_288 && rayon::current_num_threads() > 1 {
             ssm_state
                 .par_chunks_mut(CHANNELS_PER_TASK * d_state)
                 .zip(out.par_chunks_mut(CHANNELS_PER_TASK))
@@ -755,13 +790,10 @@ fn run_mamba1_layer_step(
     let params = load_mamba1_layer_params(cache, weights, layer, d_inner, d_conv, d_state)?;
 
     scratch.in_proj.resize(2 * d_inner, 0.0);
-    let in_g = format!("blk.{layer}.ssm_in.weight");
-    let in_b = format!("backbone.layers.{layer}.mixer.in_proj.weight");
-    let in_m = format!("model.layers.{layer}.mamba.in_proj.weight");
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&in_g, &in_b, &in_m],
+        &params.in_proj_name,
         x_norm,
         &mut scratch.prequant,
         &mut scratch.in_proj[..2 * d_inner],
@@ -782,13 +814,10 @@ fn run_mamba1_layer_step(
     let dt_rank = params.dt_rank;
     let x_proj_dim = dt_rank + 2 * d_state;
     scratch.x_proj_seq.resize(x_proj_dim, 0.0);
-    let x_g = format!("blk.{layer}.ssm_x.weight");
-    let x_b = format!("backbone.layers.{layer}.mixer.x_proj.weight");
-    let x_m = format!("model.layers.{layer}.mamba.x_proj.weight");
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&x_g, &x_b, &x_m],
+        &params.x_proj_name,
         &scratch.conv_out[..d_inner],
         &mut scratch.prequant,
         &mut scratch.x_proj_seq[..x_proj_dim],
@@ -798,13 +827,10 @@ fn run_mamba1_layer_step(
     let c_vec = &scratch.x_proj_seq[dt_rank + d_state..x_proj_dim];
 
     scratch.dt_seq.resize(d_inner, 0.0);
-    let dt_g = format!("blk.{layer}.ssm_dt.weight");
-    let dt_b = format!("backbone.layers.{layer}.mixer.dt_proj.weight");
-    let dt_m = format!("model.layers.{layer}.mamba.dt_proj.weight");
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&dt_g, &dt_b, &dt_m],
+        &params.dt_proj_name,
         dt_low,
         &mut scratch.prequant,
         &mut scratch.dt_seq[..d_inner],
@@ -827,13 +853,10 @@ fn run_mamba1_layer_step(
     );
 
     scratch.out_proj.resize(hidden_dim, 0.0);
-    let out_g = format!("blk.{layer}.ssm_out.weight");
-    let out_b = format!("backbone.layers.{layer}.mixer.out_proj.weight");
-    let out_m = format!("model.layers.{layer}.mamba.out_proj.weight");
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&out_g, &out_b, &out_m],
+        &params.out_proj_name,
         &scratch.ssm_y[..d_inner],
         &mut scratch.prequant,
         &mut scratch.out_proj[..hidden_dim],
@@ -1599,15 +1622,17 @@ impl Mamba2Recipe {
         let conv_channels_max = if is_mamba1 {
             d_inner
         } else {
-            (0..num_layers)
-                .map(|l| {
-                    load_mamba2_layer_params(
-                        cache, weights, l, d_inner, d_conv, d_state, n_heads, n_groups,
-                    )
-                    .map_or(d_inner, |p| p.conv_channels)
-                })
-                .max()
-                .unwrap_or(d_inner)
+            cached_mamba2_max_conv_channels_with(cache, || {
+                (0..num_layers)
+                    .map(|l| {
+                        load_mamba2_layer_params(
+                            cache, weights, l, d_inner, d_conv, d_state, n_heads, n_groups,
+                        )
+                        .map_or(d_inner, |p| p.conv_channels)
+                    })
+                    .max()
+                    .unwrap_or(d_inner)
+            })
         };
         let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
 
