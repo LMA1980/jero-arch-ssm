@@ -490,6 +490,40 @@ pub(crate) fn validate_projection_view(
     Ok(())
 }
 
+/// Strictly projects `input` into a caller-owned `out` buffer using a pre-resolved tensor name
+/// and shared [`PrequantizedInput`], avoiding per-token `contains_tensor` probes.
+pub(crate) fn project_named_into_with_prequant(
+    weights: &dyn ModelWeights,
+    tensor_name: &str,
+    input: &[f32],
+    prequant: &mut PrequantizedInput,
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let out_len = out.len();
+    if out_len == 0 || input.is_empty() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: format!(
+                "linear projection requires non-zero dimensions (out_len={out_len}, in_len={})",
+                input.len()
+            ),
+        });
+    }
+    let view = weights.tensor(tensor_name)?;
+    validate_projection_view(&view, out_len, input.len())?;
+    prequant.matvec(out, &view, input)?;
+    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(tensor_bounds_err(
+            &view,
+            format!("linear projection produced non-finite output at index {idx}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Strictly projects `input` into a caller-owned `out` buffer using a shared [`PrequantizedInput`].
 pub(crate) fn project_linear_into_with_prequant(
     weights: &dyn ModelWeights,

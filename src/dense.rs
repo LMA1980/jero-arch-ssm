@@ -53,6 +53,7 @@ struct GqaHeadDims {
 /// Reusable scratch buffers shared across layers during single-token decode and batched prefill.
 #[derive(Debug, Default)]
 pub(crate) struct DenseScratch {
+    pub(crate) hidden: Vec<f32>,
     pub(crate) norm_hidden: Vec<f32>,
     pub(crate) q: Vec<f32>,
     pub(crate) k: Vec<f32>,
