@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use jero_core::{K3Error, ModelWeights, TensorView};
 
+use crate::mamba2::{Mamba1LayerParams, Mamba2LayerParams};
 use crate::weights::{decode_tensor_f32, resolve_optional_tensor, resolve_required_tensor};
 
 const MAX_CACHED_MODELS: usize = 8;
@@ -106,19 +107,105 @@ fn fingerprint_weights(weights: &dyn ModelWeights) -> Option<ModelFingerprint> {
     })
 }
 
-/// Cached per-layer boolean/geometry hints probed once per model checkpoint.
+/// Cached per-layer boolean/geometry hints probed once per model checkpoint, packed as bitflags.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CachedLayerFlags {
-    pub(crate) use_qk_norm: bool,
-    pub(crate) use_qkv_bias: bool,
-    pub(crate) has_ffn_down_bias: bool,
+    bits: u8,
 }
+
+impl CachedLayerFlags {
+    const QK_NORM: u8 = 1 << 0;
+    const QKV_BIAS: u8 = 1 << 1;
+    const O_BIAS: u8 = 1 << 2;
+    const ATTN_GATE: u8 = 1 << 3;
+    const FFN_DOWN_BIAS: u8 = 1 << 4;
+    const POST_ATTN_NORM: u8 = 1 << 5;
+    const POST_FFN_NORM: u8 = 1 << 6;
+
+    const fn with_flag(mut self, mask: u8, enabled: bool) -> Self {
+        if enabled {
+            self.bits |= mask;
+        } else {
+            self.bits &= !mask;
+        }
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_qk_norm(self, enabled: bool) -> Self {
+        self.with_flag(Self::QK_NORM, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_qkv_bias(self, enabled: bool) -> Self {
+        self.with_flag(Self::QKV_BIAS, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_o_bias(self, enabled: bool) -> Self {
+        self.with_flag(Self::O_BIAS, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_attn_gate(self, enabled: bool) -> Self {
+        self.with_flag(Self::ATTN_GATE, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_ffn_down_bias(self, enabled: bool) -> Self {
+        self.with_flag(Self::FFN_DOWN_BIAS, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_post_attn_norm(self, enabled: bool) -> Self {
+        self.with_flag(Self::POST_ATTN_NORM, enabled)
+    }
+
+    #[must_use]
+    pub(crate) const fn with_post_ffn_norm(self, enabled: bool) -> Self {
+        self.with_flag(Self::POST_FFN_NORM, enabled)
+    }
+
+    pub(crate) const fn use_qk_norm(self) -> bool {
+        (self.bits & Self::QK_NORM) != 0
+    }
+
+    pub(crate) const fn use_qkv_bias(self) -> bool {
+        (self.bits & Self::QKV_BIAS) != 0
+    }
+
+    pub(crate) const fn has_o_bias(self) -> bool {
+        (self.bits & Self::O_BIAS) != 0
+    }
+
+    pub(crate) const fn has_attn_gate(self) -> bool {
+        (self.bits & Self::ATTN_GATE) != 0
+    }
+
+    pub(crate) const fn has_ffn_down_bias(self) -> bool {
+        (self.bits & Self::FFN_DOWN_BIAS) != 0
+    }
+
+    pub(crate) const fn has_post_attn_norm(self) -> bool {
+        (self.bits & Self::POST_ATTN_NORM) != 0
+    }
+
+    pub(crate) const fn has_post_ffn_norm(self) -> bool {
+        (self.bits & Self::POST_FFN_NORM) != 0
+    }
+}
+
+type Mamba1CacheKey = (usize, usize, usize, usize);
+type Mamba2CacheKey = (usize, usize, usize, usize, usize, usize);
 
 #[derive(Debug, Default)]
 pub(crate) struct CachedModelState {
     vectors_f32: RwLock<HashMap<String, Option<Arc<[f32]>>>>,
     mamba_a_neg: RwLock<HashMap<String, Arc<[f32]>>>,
     layer_flags: RwLock<HashMap<usize, CachedLayerFlags>>,
+    ssm_input_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
+    mamba1_layers: RwLock<HashMap<Mamba1CacheKey, Arc<Mamba1LayerParams>>>,
+    mamba2_layers: RwLock<HashMap<Mamba2CacheKey, Arc<Mamba2LayerParams>>>,
     ssm_heads_hint: RwLock<Option<usize>>,
     is_mamba1: RwLock<Option<bool>>,
     is_rwkv7_authoritative: RwLock<Option<bool>>,
@@ -325,6 +412,66 @@ pub(crate) fn cached_is_mamba1_with(
     val
 }
 
+pub(crate) fn cached_ssm_input_norm_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    compute: impl FnOnce() -> Result<Arc<[f32]>, K3Error>,
+) -> Result<Arc<[f32]>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.ssm_input_norms.read()
+        && let Some(norm) = guard.get(&layer)
+    {
+        return Ok(Arc::clone(norm));
+    }
+    let norm = compute()?;
+    if let Ok(mut guard) = state.ssm_input_norms.write() {
+        guard.insert(layer, Arc::clone(&norm));
+    }
+    Ok(norm)
+}
+
+pub(crate) fn cached_mamba1_layer_with(
+    cache: Option<&CachedModelState>,
+    key: (usize, usize, usize, usize),
+    compute: impl FnOnce() -> Result<Arc<Mamba1LayerParams>, K3Error>,
+) -> Result<Arc<Mamba1LayerParams>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.mamba1_layers.read()
+        && let Some(params) = guard.get(&key)
+    {
+        return Ok(Arc::clone(params));
+    }
+    let params = compute()?;
+    if let Ok(mut guard) = state.mamba1_layers.write() {
+        guard.insert(key, Arc::clone(&params));
+    }
+    Ok(params)
+}
+
+pub(crate) fn cached_mamba2_layer_with(
+    cache: Option<&CachedModelState>,
+    key: (usize, usize, usize, usize, usize, usize),
+    compute: impl FnOnce() -> Result<Arc<Mamba2LayerParams>, K3Error>,
+) -> Result<Arc<Mamba2LayerParams>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.mamba2_layers.read()
+        && let Some(params) = guard.get(&key)
+    {
+        return Ok(Arc::clone(params));
+    }
+    let params = compute()?;
+    if let Ok(mut guard) = state.mamba2_layers.write() {
+        guard.insert(key, Arc::clone(&params));
+    }
+    Ok(params)
+}
+
 pub(crate) fn cached_is_rwkv7_authoritative_with(
     cache: Option<&CachedModelState>,
     compute: impl FnOnce() -> bool,
@@ -342,4 +489,21 @@ pub(crate) fn cached_is_rwkv7_authoritative_with(
         *guard = Some(val);
     }
     val
+}
+
+pub(crate) fn with_tls_scratch<S: Default, R>(
+    cell_key: &'static std::thread::LocalKey<std::cell::RefCell<Option<S>>>,
+    f: impl FnOnce(&mut S) -> R,
+) -> R {
+    let mut scratch = cell_key
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    let res = f(&mut scratch);
+    cell_key.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(scratch);
+        }
+    });
+    res
 }

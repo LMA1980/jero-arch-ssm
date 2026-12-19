@@ -1,5 +1,6 @@
 //! `jero-arch-ssm`: State-space and hybrid recurrent-transformer recipes (`Mamba`, `Mamba2`,
-//! `RWKV6/7`, `Jamba`, `Zamba2`, `Granite`, `LFM2`, `LFM2.5-MoE`) for the `SpacemiT` K3 platform.
+//! `RWKV6/7`, `Jamba`, `Zamba2`, `Granite`, `LFM2`, `LFM2.5-MoE`, `LFM3`, `Nemotron-H`,
+//! `Nemotron-H MoE`) for the `SpacemiT` K3 platform.
 //!
 //! Enforces strict ADR-045 fail-closed weight hydration across both `GgufFile` and `SafeTensorsFile`
 //! checkpoints with O(1) double-buffered ping-pong recurrent state arenas.
@@ -11,7 +12,9 @@ mod cache;
 mod dense;
 pub mod granite;
 pub mod hybrid;
+pub mod lfm3;
 pub mod mamba2;
+pub mod nemotron_h;
 pub mod rwkv7;
 pub mod schedule;
 mod weights;
@@ -22,8 +25,10 @@ mod tests;
 pub use arena::{RECURRENT_HEADER_FLOATS, inspect_ping_pong_header};
 pub use dense::select_top_k_experts;
 pub use granite::GraniteRecipe;
-pub use hybrid::{HybridSsmTransformerRecipe, Lfm2MoeRecipe, lfm2_shortconv_step};
+pub use hybrid::{HybridSsmTransformerRecipe, Lfm2MoeRecipe, Lfm2Recipe, lfm2_shortconv_step};
+pub use lfm3::Lfm3Recipe;
 pub use mamba2::Mamba2Recipe;
+pub use nemotron_h::{NemotronHLayerKind, NemotronHRecipe};
 pub use rwkv7::Rwkv7Recipe;
 pub use schedule::{
     HybridLayerKind, KV_BLOCK_SIZE, count_hybrid_schedule_layers,
