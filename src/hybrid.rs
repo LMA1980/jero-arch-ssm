@@ -18,7 +18,7 @@ use crate::dense::{
     DenseAttnLayerSpec, DenseScratch, dispatch_moe_ffn_batch, even_head_dim,
     finalize_scaled_logits_with_prequant, rmsnorm_standard, router_present, run_decode_with,
     run_dense_attention_prefill_scaled, run_dense_attention_sublayer_scaled,
-    run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
+    run_dense_swiglu_ffn_cached, run_dense_swiglu_ffn_into, run_dense_swiglu_ffn_prefill,
 };
 use crate::mamba2::{
     MambaScratch, apply_grouped_ssm_norm, load_mamba2_layer_params, probe_ssm_conv_channels,
@@ -1705,7 +1705,16 @@ impl ArchRecipe for HybridSsmTransformerRecipe {
                     dense_scratch,
                     mamba_scratch,
                     |layer, norm_in, w, ds| {
-                        run_dense_swiglu_ffn_into(layer, hidden_dim, ffn_dim, norm_in, w, ds)
+                        let cache_arc = model_cache_for(w);
+                        run_dense_swiglu_ffn_cached(
+                            cache_arc.as_deref(),
+                            layer,
+                            hidden_dim,
+                            ffn_dim,
+                            norm_in,
+                            w,
+                            ds,
+                        )
                     },
                 )
             })

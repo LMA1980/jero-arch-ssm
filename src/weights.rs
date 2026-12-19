@@ -645,6 +645,7 @@ pub(crate) fn matmul_linear_batch_strict_with_prequant(
 ///
 /// Uses [`matmul_prequant_q8_parallel`] across all supported formats when `m > 1`, falling back to
 /// single-token `matvec_any` when `m == 1` or for non-2D synthetic tensor shapes.
+#[cfg(test)]
 pub(crate) fn matmul_linear_batch_strict(
     weights: &dyn ModelWeights,
     candidates: &[&str],
