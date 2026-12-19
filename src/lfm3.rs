@@ -488,6 +488,9 @@ impl Lfm3Recipe {
         let rec_region = &mut rest[..rec_len];
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
         let mut post_norm_tmp = Vec::new();
@@ -768,6 +771,7 @@ impl Lfm3Recipe {
             )?;
         }
 
+        let start_pos = ctx.position();
         let compute_logits = ctx.compute_logits();
         let (final_logits, kv_slice, _) = ctx.buffers_and_scratch_mut();
         let logits_len = final_logits.len();
@@ -785,6 +789,9 @@ impl Lfm3Recipe {
         let rec_region = &mut rest[..rec_len];
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if start_pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
         let mut post_norm_tmp = Vec::new();

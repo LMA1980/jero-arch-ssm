@@ -800,9 +800,10 @@ impl NemotronHRecipe {
         }
 
         // Optional latent up-projection back to `hidden_dim`.
-        let latent_up_g = format!("blk.{layer}.ffn_latent_up.weight");
-        let latent_up_h = format!("model.layers.{layer}.mlp.fc2_latent_proj.weight");
-        if let Some(lu_view) = resolve_optional_tensor(weights, &[&latent_up_g, &latent_up_h])? {
+        if moe_dim < hidden_dim {
+            let latent_up_g = format!("blk.{layer}.ffn_latent_up.weight");
+            let latent_up_h = format!("model.layers.{layer}.mlp.fc2_latent_proj.weight");
+            let lu_view = resolve_required_tensor(weights, &[&latent_up_g, &latent_up_h])?;
             scratch.expert_out.resize(hidden_dim, 0.0);
             matvec_any(&mut scratch.expert_out[..hidden_dim], &lu_view, &moe_acc)?;
             for (dst, &src) in out.iter_mut().zip(scratch.expert_out[..hidden_dim].iter()) {
@@ -1063,13 +1064,23 @@ impl NemotronHRecipe {
     ) -> Result<(), K3Error> {
         let layer = expert_spec.layer;
         let moe_dim = expert_spec.moe_dim;
-        let latent_up_view = resolve_optional_tensor(
-            weights,
-            &[
-                &format!("blk.{layer}.ffn_latent_up.weight"),
-                &format!("model.layers.{layer}.mlp.fc2_latent_proj.weight"),
-            ],
-        )?;
+        let latent_up_view = if latent_in.is_some() {
+            Some(resolve_required_tensor(
+                weights,
+                &[
+                    &format!("blk.{layer}.ffn_latent_up.weight"),
+                    &format!("model.layers.{layer}.mlp.fc2_latent_proj.weight"),
+                ],
+            )?)
+        } else {
+            resolve_optional_tensor(
+                weights,
+                &[
+                    &format!("blk.{layer}.ffn_latent_up.weight"),
+                    &format!("model.layers.{layer}.mlp.fc2_latent_proj.weight"),
+                ],
+            )?
+        };
         let moe_in = latent_in.unwrap_or(norm_in);
         if latent_in.is_none() && latent_up_view.is_none() {
             return run_bucketed_moe_experts_batch(
@@ -1265,6 +1276,9 @@ impl NemotronHRecipe {
         let rec_region = &mut rest[..rec_len];
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
 
@@ -1492,6 +1506,7 @@ impl NemotronHRecipe {
             )?;
         }
 
+        let start_pos = ctx.position();
         let compute_logits = ctx.compute_logits();
         let (final_logits, kv_slice, _) = ctx.buffers_and_scratch_mut();
         let logits_len = final_logits.len();
@@ -1509,6 +1524,9 @@ impl NemotronHRecipe {
         let rec_region = &mut rest[..rec_len];
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if start_pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let layer_stride = kv_region.len().checked_div(num_kv_layers).unwrap_or(0);
 

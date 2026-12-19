@@ -65,6 +65,19 @@ impl<'a> PingPongRecurrentArena<'a> {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.active_bank = 0;
+        self.committed_step = 0;
+        if self.uses_arena {
+            let bank_floats = self.num_slots.saturating_mul(self.slot_floats);
+            let total = RECURRENT_HEADER_FLOATS.saturating_add(bank_floats.saturating_mul(2));
+            let end = total.min(self.backing.len());
+            self.backing[..end].fill(0.0);
+        } else {
+            self.fallback.fill(0.0);
+        }
+    }
+
     pub(crate) fn read_slot(&self, slot_idx: usize, dst: &mut [f32]) {
         if slot_idx >= self.num_slots || dst.is_empty() {
             return;

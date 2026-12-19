@@ -195,14 +195,17 @@ impl CachedLayerFlags {
     }
 }
 
+type Mamba1CacheKey = (usize, usize, usize, usize);
+type Mamba2CacheKey = (usize, usize, usize, usize, usize, usize);
+
 #[derive(Debug, Default)]
 pub(crate) struct CachedModelState {
     vectors_f32: RwLock<HashMap<String, Option<Arc<[f32]>>>>,
     mamba_a_neg: RwLock<HashMap<String, Arc<[f32]>>>,
     layer_flags: RwLock<HashMap<usize, CachedLayerFlags>>,
     ssm_input_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
-    mamba1_layers: RwLock<HashMap<usize, Arc<Mamba1LayerParams>>>,
-    mamba2_layers: RwLock<HashMap<usize, Arc<Mamba2LayerParams>>>,
+    mamba1_layers: RwLock<HashMap<Mamba1CacheKey, Arc<Mamba1LayerParams>>>,
+    mamba2_layers: RwLock<HashMap<Mamba2CacheKey, Arc<Mamba2LayerParams>>>,
     ssm_heads_hint: RwLock<Option<usize>>,
     is_mamba1: RwLock<Option<bool>>,
     is_rwkv7_authoritative: RwLock<Option<bool>>,
@@ -431,40 +434,40 @@ pub(crate) fn cached_ssm_input_norm_with(
 
 pub(crate) fn cached_mamba1_layer_with(
     cache: Option<&CachedModelState>,
-    layer: usize,
+    key: (usize, usize, usize, usize),
     compute: impl FnOnce() -> Result<Arc<Mamba1LayerParams>, K3Error>,
 ) -> Result<Arc<Mamba1LayerParams>, K3Error> {
     let Some(state) = cache else {
         return compute();
     };
     if let Ok(guard) = state.mamba1_layers.read()
-        && let Some(params) = guard.get(&layer)
+        && let Some(params) = guard.get(&key)
     {
         return Ok(Arc::clone(params));
     }
     let params = compute()?;
     if let Ok(mut guard) = state.mamba1_layers.write() {
-        guard.insert(layer, Arc::clone(&params));
+        guard.insert(key, Arc::clone(&params));
     }
     Ok(params)
 }
 
 pub(crate) fn cached_mamba2_layer_with(
     cache: Option<&CachedModelState>,
-    layer: usize,
+    key: (usize, usize, usize, usize, usize, usize),
     compute: impl FnOnce() -> Result<Arc<Mamba2LayerParams>, K3Error>,
 ) -> Result<Arc<Mamba2LayerParams>, K3Error> {
     let Some(state) = cache else {
         return compute();
     };
     if let Ok(guard) = state.mamba2_layers.read()
-        && let Some(params) = guard.get(&layer)
+        && let Some(params) = guard.get(&key)
     {
         return Ok(Arc::clone(params));
     }
     let params = compute()?;
     if let Ok(mut guard) = state.mamba2_layers.write() {
-        guard.insert(layer, Arc::clone(&params));
+        guard.insert(key, Arc::clone(&params));
     }
     Ok(params)
 }

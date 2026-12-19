@@ -1266,6 +1266,9 @@ impl HybridSsmTransformerRecipe {
 
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let residual_scale = self.residual_scale;
         let ssm_geom = (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups);
@@ -1493,6 +1496,9 @@ impl HybridSsmTransformerRecipe {
 
         let mut rec_arena =
             PingPongRecurrentArena::open(rec_region, num_rec_layers, rec_slot_floats);
+        if start_pos == 0 {
+            rec_arena.reset();
+        }
         mamba_scratch.slot_buf.resize(rec_slot_floats, 0.0);
         let residual_scale = self.residual_scale;
         let ssm_geom = (d_inner, d_conv, d_state, ssm_heads, ssm_head_dim, n_groups);

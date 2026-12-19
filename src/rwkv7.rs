@@ -1322,6 +1322,9 @@ impl Rwkv7Recipe {
 
         let mut slot_buf = vec![0.0_f32; slot_floats];
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
+        if pos == 0 {
+            arena.reset();
+        }
         for layer in 0..num_layers {
             arena.read_slot(layer, &mut slot_buf[..slot_floats]);
             let (prev_both, wkv_state) = slot_buf[..slot_floats].split_at_mut(2 * hidden_dim);
@@ -1549,14 +1552,13 @@ impl ArchRecipe for Rwkv7Recipe {
         }
 
         let mut slot_buf = vec![0.0_f32; slot_floats];
-        let mut v_first_batch = if authoritative {
-            vec![0.0_f32; seq_len * vec_dim]
-        } else {
-            Vec::new()
-        };
+        let mut v_first_batch = vec![0.0_f32; if authoritative { seq_len * vec_dim } else { 0 }];
         let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
         let logits_len = final_logits.len();
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
+        if start_pos == 0 {
+            arena.reset();
+        }
         for layer in 0..num_layers {
             arena.read_slot(layer, &mut slot_buf[..slot_floats]);
             self.execute_prefill_layer(

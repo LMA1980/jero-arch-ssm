@@ -129,87 +129,91 @@ pub(crate) fn load_mamba2_layer_params(
     n_heads: usize,
     n_groups: usize,
 ) -> Result<Arc<Mamba2LayerParams>, K3Error> {
-    cached_mamba2_layer_with(cache, layer, || {
-        let (conv_channels, conv_is_xbc) =
-            probe_ssm_conv_channels(weights, layer, d_inner, d_conv, n_groups, d_state)?;
+    cached_mamba2_layer_with(
+        cache,
+        (layer, d_inner, d_conv, d_state, n_heads, n_groups),
+        || {
+            let (conv_channels, conv_is_xbc) =
+                probe_ssm_conv_channels(weights, layer, d_inner, d_conv, n_groups, d_state)?;
 
-        let conv_weight_gguf = format!("blk.{layer}.ssm_conv1d.weight");
-        let conv_weight_bb = format!("backbone.layers.{layer}.mixer.conv1d.weight");
-        let conv_weight_hf = format!("model.layers.{layer}.mamba.conv1d.weight");
-        let conv_weight = cached_required_f32_with(
-            cache,
-            weights,
-            &[&conv_weight_gguf, &conv_weight_bb, &conv_weight_hf],
-            conv_channels * d_conv,
-        )?;
+            let conv_weight_gguf = format!("blk.{layer}.ssm_conv1d.weight");
+            let conv_weight_bb = format!("backbone.layers.{layer}.mixer.conv1d.weight");
+            let conv_weight_hf = format!("model.layers.{layer}.mamba.conv1d.weight");
+            let conv_weight = cached_required_f32_with(
+                cache,
+                weights,
+                &[&conv_weight_gguf, &conv_weight_bb, &conv_weight_hf],
+                conv_channels * d_conv,
+            )?;
 
-        let conv_bias_gguf = format!("blk.{layer}.ssm_conv1d.bias");
-        let conv_bias_bb = format!("backbone.layers.{layer}.mixer.conv1d.bias");
-        let conv_bias_hf = format!("model.layers.{layer}.mamba.conv1d.bias");
-        let conv_bias = cached_optional_f32_with(
-            cache,
-            weights,
-            &[&conv_bias_gguf, &conv_bias_bb, &conv_bias_hf],
-            conv_channels,
-        )?;
+            let conv_bias_gguf = format!("blk.{layer}.ssm_conv1d.bias");
+            let conv_bias_bb = format!("backbone.layers.{layer}.mixer.conv1d.bias");
+            let conv_bias_hf = format!("model.layers.{layer}.mamba.conv1d.bias");
+            let conv_bias = cached_optional_f32_with(
+                cache,
+                weights,
+                &[&conv_bias_gguf, &conv_bias_bb, &conv_bias_hf],
+                conv_channels,
+            )?;
 
-        let dt_bias_gguf = format!("blk.{layer}.ssm_dt.bias");
-        let dt_bias_bb = format!("backbone.layers.{layer}.mixer.dt_bias");
-        let dt_bias_hf = format!("model.layers.{layer}.mamba.dt_bias");
-        let dt_bias = cached_optional_f32_with(
-            cache,
-            weights,
-            &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf],
-            n_heads,
-        )?;
+            let dt_bias_gguf = format!("blk.{layer}.ssm_dt.bias");
+            let dt_bias_bb = format!("backbone.layers.{layer}.mixer.dt_bias");
+            let dt_bias_hf = format!("model.layers.{layer}.mamba.dt_bias");
+            let dt_bias = cached_optional_f32_with(
+                cache,
+                weights,
+                &[&dt_bias_gguf, &dt_bias_bb, &dt_bias_hf],
+                n_heads,
+            )?;
 
-        let a_log_gguf = format!("blk.{layer}.ssm_a");
-        let a_log_bb = format!("backbone.layers.{layer}.mixer.A_log");
-        let a_log_hf = format!("model.layers.{layer}.mamba.A_log");
-        let a_neg = cached_mamba_a_neg_with(
-            cache,
-            weights,
-            &[&a_log_gguf, &a_log_bb, &a_log_hf],
-            n_heads,
-        )?;
+            let a_log_gguf = format!("blk.{layer}.ssm_a");
+            let a_log_bb = format!("backbone.layers.{layer}.mixer.A_log");
+            let a_log_hf = format!("model.layers.{layer}.mamba.A_log");
+            let a_neg = cached_mamba_a_neg_with(
+                cache,
+                weights,
+                &[&a_log_gguf, &a_log_bb, &a_log_hf],
+                n_heads,
+            )?;
 
-        let skip_d_gguf = format!("blk.{layer}.ssm_d");
-        let skip_d_bb = format!("backbone.layers.{layer}.mixer.D");
-        let skip_d_hf = format!("model.layers.{layer}.mamba.D");
-        let d_skip = cached_required_f32_with(
-            cache,
-            weights,
-            &[&skip_d_gguf, &skip_d_bb, &skip_d_hf],
-            n_heads,
-        )?;
+            let skip_d_gguf = format!("blk.{layer}.ssm_d");
+            let skip_d_bb = format!("backbone.layers.{layer}.mixer.D");
+            let skip_d_hf = format!("model.layers.{layer}.mamba.D");
+            let d_skip = cached_required_f32_with(
+                cache,
+                weights,
+                &[&skip_d_gguf, &skip_d_bb, &skip_d_hf],
+                n_heads,
+            )?;
 
-        let n_attn = format!("blk.{layer}.attn_norm.weight");
-        let n_op = format!("blk.{layer}.operator_norm.weight");
-        let n_b = format!("backbone.layers.{layer}.norm.weight");
-        let n_hf = format!("model.layers.{layer}.input_layernorm.weight");
-        let has_separate_in_norm = has_any_tensor(weights, &[&n_attn, &n_op, &n_b, &n_hf]);
-        let ssm_norm = if has_separate_in_norm {
-            let sn_g = format!("blk.{layer}.ssm_norm.weight");
-            let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
-            let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
-            cached_optional_f32_with(cache, weights, &[&sn_g, &sn_b, &sn_h], d_inner)?
-        } else {
-            let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
-            let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
-            cached_optional_f32_with(cache, weights, &[&sn_b, &sn_h], d_inner)?
-        };
+            let n_attn = format!("blk.{layer}.attn_norm.weight");
+            let n_op = format!("blk.{layer}.operator_norm.weight");
+            let n_b = format!("backbone.layers.{layer}.norm.weight");
+            let n_hf = format!("model.layers.{layer}.input_layernorm.weight");
+            let has_separate_in_norm = has_any_tensor(weights, &[&n_attn, &n_op, &n_b, &n_hf]);
+            let ssm_norm = if has_separate_in_norm {
+                let sn_g = format!("blk.{layer}.ssm_norm.weight");
+                let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
+                let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
+                cached_optional_f32_with(cache, weights, &[&sn_g, &sn_b, &sn_h], d_inner)?
+            } else {
+                let sn_b = format!("backbone.layers.{layer}.mixer.norm.weight");
+                let sn_h = format!("model.layers.{layer}.mamba.norm.weight");
+                cached_optional_f32_with(cache, weights, &[&sn_b, &sn_h], d_inner)?
+            };
 
-        Ok(Arc::new(Mamba2LayerParams {
-            conv_channels,
-            conv_is_xbc,
-            conv_weight,
-            conv_bias,
-            dt_bias,
-            a_neg,
-            d_skip,
-            ssm_norm,
-        }))
-    })
+            Ok(Arc::new(Mamba2LayerParams {
+                conv_channels,
+                conv_is_xbc,
+                conv_weight,
+                conv_bias,
+                dt_bias,
+                a_neg,
+                d_skip,
+                ssm_norm,
+            }))
+        },
+    )
 }
 
 fn load_mamba1_layer_params(
@@ -220,7 +224,7 @@ fn load_mamba1_layer_params(
     d_conv: usize,
     d_state: usize,
 ) -> Result<Arc<Mamba1LayerParams>, K3Error> {
-    cached_mamba1_layer_with(cache, layer, || {
+    cached_mamba1_layer_with(cache, (layer, d_inner, d_conv, d_state), || {
         let dt_rank = resolve_mamba1_dt_rank(weights, layer, d_inner, d_state)?;
         let cw_g = format!("blk.{layer}.ssm_conv1d.weight");
         let cw_b = format!("backbone.layers.{layer}.mixer.conv1d.weight");
@@ -1014,6 +1018,19 @@ impl Mamba2Recipe {
         }
 
         let conv_state_elems = params.conv_channels * (d_conv - 1);
+        let needed_slot = conv_state_elems.saturating_add(d_inner.saturating_mul(d_state));
+        if scratch.slot_buf.len() < needed_slot {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: format!("blk.{layer}.ssm_conv1d.weight"),
+                offset: 0,
+                byte_len: needed_slot,
+                buffer_len: scratch.slot_buf.len(),
+                reason: format!(
+                    "mamba2 slot buffer ({}) smaller than required {needed_slot}",
+                    scratch.slot_buf.len()
+                ),
+            });
+        }
         arena.read_slot(layer, &mut scratch.slot_buf);
         let (conv_state, ssm_rest) = scratch.slot_buf.split_at_mut(conv_state_elems);
         let ssm_state = &mut ssm_rest[..d_inner * d_state];
@@ -1417,8 +1434,13 @@ impl Mamba2Recipe {
         let conv_channels_max = if is_mamba1 {
             d_inner
         } else {
-            probe_ssm_conv_channels(weights, 0, d_inner, d_conv, n_groups, d_state)
-                .map_or(d_inner, |(c, _)| c)
+            (0..num_layers)
+                .map(|l| {
+                    probe_ssm_conv_channels(weights, l, d_inner, d_conv, n_groups, d_state)
+                        .map_or(d_inner, |(c, _)| c)
+                })
+                .max()
+                .unwrap_or(d_inner)
         };
         let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
         scratch.slot_buf.resize(slot_floats, 0.0);
@@ -1427,6 +1449,7 @@ impl Mamba2Recipe {
         let logits_len = final_logits.len();
         let mut norm_seq = vec![0.0_f32; seq_len * hidden_dim];
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
+        arena.reset();
 
         for layer in 0..num_layers {
             if is_mamba1 {
@@ -1509,6 +1532,19 @@ impl Mamba2Recipe {
                     cache, weights, layer, d_inner, d_conv, d_state, n_heads, n_groups,
                 )?;
                 let conv_elems = p.conv_channels * (d_conv - 1);
+                let needed_slot = conv_elems.saturating_add(d_inner.saturating_mul(d_state));
+                if slot_buf.len() < needed_slot {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: format!("blk.{layer}.ssm_conv1d.weight"),
+                        offset: 0,
+                        byte_len: needed_slot,
+                        buffer_len: slot_buf.len(),
+                        reason: format!(
+                            "mamba2 slot buffer ({}) smaller than required {needed_slot}",
+                            slot_buf.len()
+                        ),
+                    });
+                }
                 let (conv_state, ssm_rest) = slot_buf.split_at_mut(conv_elems);
                 let ssm_state = &mut ssm_rest[..d_inner * d_state];
                 run_mamba2_layer_step(
@@ -1563,10 +1599,15 @@ impl Mamba2Recipe {
         let conv_channels_max = if is_mamba1 {
             d_inner
         } else {
-            load_mamba2_layer_params(
-                cache, weights, 0, d_inner, d_conv, d_state, n_heads, n_groups,
-            )
-            .map_or(d_inner, |p| p.conv_channels)
+            (0..num_layers)
+                .map(|l| {
+                    load_mamba2_layer_params(
+                        cache, weights, l, d_inner, d_conv, d_state, n_heads, n_groups,
+                    )
+                    .map_or(d_inner, |p| p.conv_channels)
+                })
+                .max()
+                .unwrap_or(d_inner)
         };
         let slot_floats = conv_channels_max * (d_conv - 1) + d_inner * d_state;
 
@@ -1579,6 +1620,9 @@ impl Mamba2Recipe {
         scratch.slot_buf.resize(slot_floats, 0.0);
         let mut slot_buf = std::mem::take(&mut scratch.slot_buf);
         let mut arena = PingPongRecurrentArena::open(kv_cache, num_layers, slot_floats);
+        if pos == 0 {
+            arena.reset();
+        }
         scratch.normed.resize(hidden_dim, 0.0);
         let mut normed = std::mem::take(&mut scratch.normed);
 
