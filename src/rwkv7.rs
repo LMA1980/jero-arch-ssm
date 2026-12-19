@@ -16,10 +16,10 @@ use crate::dense::{
     run_decode_with,
 };
 use crate::weights::{
-    PrequantizedInput, add_bias_if_present_strict, embed_token_into, has_any_tensor,
-    is_supported_quant, matmul_linear_batch_strict, project_linear_into,
-    project_linear_into_with_prequant, project_named_into_with_prequant, resolve_optional_tensor,
-    resolve_required_tensor, tensor_bounds_err,
+    PrequantizedInput, add_bias_if_present_strict, add_optional_bias_batch, embed_token_into,
+    has_any_tensor, is_supported_quant, matmul_linear_batch_strict_with_prequant,
+    project_linear_into, project_linear_into_with_prequant, project_named_into_with_prequant,
+    resolve_optional_tensor, resolve_required_tensor, tensor_bounds_err,
 };
 
 const RWKV7_DECAY_SCALE: f32 = -0.606_530_66;
@@ -1207,6 +1207,7 @@ impl Rwkv7Recipe {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "batched channel-mix prefill dispatches matmul_quant_parallel over [M, hidden] -> [M, ffn] -> [M, hidden]"
     )]
     fn execute_channel_mix_prefill(
@@ -1257,55 +1258,78 @@ impl Rwkv7Recipe {
             &scratch.x_norm_batch[(seq_len - 1) * hidden_dim..seq_len * hidden_dim],
         );
 
-        let key_g1 = format!("blk.{layer}.channel_mix_key.weight");
-        let key_g2 = format!("blk.{layer}.ffn_key.weight");
-        let key_hf = format!("rwkv.blocks.{layer}.ffn.key.weight");
-        let val_g1 = format!("blk.{layer}.channel_mix_value.weight");
-        let val_g2 = format!("blk.{layer}.ffn_value.weight");
-        let val_hf = format!("rwkv.blocks.{layer}.ffn.value.weight");
+        let cm_names = cached_rwkv_cm_names_with(cache, layer, || {
+            let key_g1 = format!("blk.{layer}.channel_mix_key.weight");
+            let key_g2 = format!("blk.{layer}.ffn_key.weight");
+            let key_hf = format!("rwkv.blocks.{layer}.ffn.key.weight");
+            let key_name = resolve_required_tensor(weights, &[&key_g1, &key_g2, &key_hf])?
+                .name()
+                .to_owned();
+            let val_g1 = format!("blk.{layer}.channel_mix_value.weight");
+            let val_g2 = format!("blk.{layer}.ffn_value.weight");
+            let val_hf = format!("rwkv.blocks.{layer}.ffn.value.weight");
+            let value_name = resolve_required_tensor(weights, &[&val_g1, &val_g2, &val_hf])?
+                .name()
+                .to_owned();
+            let rec_name = if authoritative {
+                let rec_g = format!("blk.{layer}.channel_mix_receptance.weight");
+                let rec_hf = format!("rwkv.blocks.{layer}.ffn.receptance.weight");
+                resolve_optional_tensor(weights, &[&rec_g, &rec_hf])?.map(|v| v.name().to_owned())
+            } else {
+                None
+            };
+            Ok(Arc::new(RwkvCmLayerNames {
+                key: key_name,
+                value: value_name,
+                rec: rec_name,
+            }))
+        })?;
 
-        matmul_linear_batch_strict(
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&key_g1, &key_g2, &key_hf],
+            &[&cm_names.key],
             &scratch.shifted_batch[..seq_len * hidden_dim],
             seq_len,
             hidden_dim,
             ffn_dim,
+            &mut scratch.prequant,
             &mut scratch.cm_k[..seq_len * ffn_dim],
         )?;
+        if let Some(ref rec_name) = cm_names.rec {
+            matmul_linear_batch_strict_with_prequant(
+                weights,
+                &[rec_name],
+                &scratch.shifted_batch[..seq_len * hidden_dim],
+                seq_len,
+                hidden_dim,
+                hidden_dim,
+                &mut scratch.prequant,
+                &mut scratch.x_norm_batch[..seq_len * hidden_dim],
+            )?;
+        }
         for k in &mut scratch.cm_k[..seq_len * ffn_dim] {
             let r = k.max(0.0);
             *k = r * r;
         }
-        matmul_linear_batch_strict(
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&val_g1, &val_g2, &val_hf],
+            &[&cm_names.value],
             &scratch.cm_k[..seq_len * ffn_dim],
             seq_len,
             ffn_dim,
             hidden_dim,
+            &mut scratch.prequant,
             &mut scratch.cm_v[..seq_len * hidden_dim],
         )?;
 
-        if authoritative {
-            let rec_g = format!("blk.{layer}.channel_mix_receptance.weight");
-            let rec_hf = format!("rwkv.blocks.{layer}.ffn.receptance.weight");
-            if resolve_optional_tensor(weights, &[&rec_g, &rec_hf])?.is_some() {
-                matmul_linear_batch_strict(
-                    weights,
-                    &[&rec_g, &rec_hf],
-                    &scratch.shifted_batch[..seq_len * hidden_dim],
-                    seq_len,
-                    hidden_dim,
-                    hidden_dim,
-                    &mut scratch.x_norm_batch[..seq_len * hidden_dim],
-                )?;
-                for (val, &r_val) in scratch.cm_v[..seq_len * hidden_dim]
-                    .iter_mut()
-                    .zip(scratch.x_norm_batch[..seq_len * hidden_dim].iter())
-                {
-                    *val *= sigmoid_f32(r_val);
-                }
+        if cm_names.rec.is_some() {
+            for (val, &r_val) in scratch.cm_v[..seq_len * hidden_dim]
+                .iter_mut()
+                .zip(scratch.x_norm_batch[..seq_len * hidden_dim].iter())
+            {
+                *val *= sigmoid_f32(r_val);
             }
         }
 
@@ -1420,7 +1444,424 @@ impl Rwkv7Recipe {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "batched RWKV prefill layer executes token-sequential WKV recurrence then batched CMix GEMM"
+        clippy::too_many_lines,
+        reason = "batched RWKV-7 authoritative time-mix prefill unlocks M=seq_len GEMM/IME on r, k, v, and output"
+    )]
+    fn execute_time_mix_authoritative_prefill(
+        &self,
+        cache: Option<&CachedModelState>,
+        layer: usize,
+        seq_len: usize,
+        n_heads: usize,
+        head_size: usize,
+        weights: &dyn ModelWeights,
+        v_first_batch: &mut [f32],
+        prev_time_shift: &mut [f32],
+        wkv_state: &mut [f32],
+        scratch: &mut RwkvScratch,
+    ) -> Result<(), K3Error> {
+        let hidden_dim = scratch.hidden.len();
+        let vec_dim = n_heads * head_size;
+        let norm_weight_cands = [
+            format!("blk.{layer}.attn_norm.weight"),
+            format!("blk.{layer}.ln1.weight"),
+            format!("rwkv.blocks.{layer}.ln1.weight"),
+        ];
+        let norm_bias_cands = [
+            format!("blk.{layer}.attn_norm.bias"),
+            format!("blk.{layer}.ln1.bias"),
+            format!("rwkv.blocks.{layer}.ln1.bias"),
+        ];
+        scratch.x_norm_batch.resize(seq_len * hidden_dim, 0.0);
+        for tok_idx in 0..seq_len {
+            let range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
+            Self::normalize_hidden_block(
+                cache,
+                weights,
+                &[
+                    &norm_weight_cands[0],
+                    &norm_weight_cands[1],
+                    &norm_weight_cands[2],
+                ],
+                Some(&[
+                    &norm_bias_cands[0],
+                    &norm_bias_cands[1],
+                    &norm_bias_cands[2],
+                ]),
+                &scratch.hidden_batch[range.clone()],
+                &mut scratch.x_norm_batch[range],
+                self.rms_eps,
+            )?;
+        }
+
+        let lerps = Self::resolve_lerp_vectors(cache, layer, hidden_dim, weights)?;
+        let total_h = seq_len * hidden_dim;
+        let total_v = seq_len * vec_dim;
+        let mut sh_r = vec![0.0_f32; total_h];
+        let mut sh_w = vec![0.0_f32; total_h];
+        let mut sh_k = vec![0.0_f32; total_h];
+        let mut sh_v = vec![0.0_f32; total_h];
+        let mut sh_a = vec![0.0_f32; total_h];
+        let mut sh_g = vec![0.0_f32; total_h];
+        for tok_idx in 0..seq_len {
+            let range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
+            let prev = if tok_idx == 0 {
+                &*prev_time_shift
+            } else {
+                &scratch.x_norm_batch[(tok_idx - 1) * hidden_dim..tok_idx * hidden_dim]
+            };
+            let cur = &scratch.x_norm_batch[range.clone()];
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.receptance, &mut sh_r[range.clone()])?;
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.decay, &mut sh_w[range.clone()])?;
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.key, &mut sh_k[range.clone()])?;
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.value, &mut sh_v[range.clone()])?;
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.iclr, &mut sh_a[range.clone()])?;
+            rwkv_token_shift_lerp_f32(prev, cur, &lerps.gate, &mut sh_g[range])?;
+        }
+        prev_time_shift.copy_from_slice(&scratch.x_norm_batch[(seq_len - 1) * hidden_dim..total_h]);
+
+        let mut r_batch = vec![0.0_f32; total_v];
+        let mut k_batch = vec![0.0_f32; total_v];
+        let mut v_batch = vec![0.0_f32; total_v];
+        let r_w = [
+            format!("blk.{layer}.time_mix_receptance.weight"),
+            format!("blk.{layer}.time_mix_r.weight"),
+            format!("rwkv.blocks.{layer}.att.receptance.weight"),
+        ];
+        let r_b = [
+            format!("blk.{layer}.time_mix_receptance.bias"),
+            format!("blk.{layer}.time_mix_r.bias"),
+            format!("rwkv.blocks.{layer}.att.receptance.bias"),
+        ];
+        let k_w = [
+            format!("blk.{layer}.time_mix_key.weight"),
+            format!("blk.{layer}.time_mix_k.weight"),
+            format!("rwkv.blocks.{layer}.att.key.weight"),
+        ];
+        let k_b = [
+            format!("blk.{layer}.time_mix_key.bias"),
+            format!("blk.{layer}.time_mix_k.bias"),
+            format!("rwkv.blocks.{layer}.att.key.bias"),
+        ];
+        let v_w = [
+            format!("blk.{layer}.time_mix_value.weight"),
+            format!("blk.{layer}.time_mix_v.weight"),
+            format!("rwkv.blocks.{layer}.att.value.weight"),
+        ];
+        let v_b = [
+            format!("blk.{layer}.time_mix_value.bias"),
+            format!("blk.{layer}.time_mix_v.bias"),
+            format!("rwkv.blocks.{layer}.att.value.bias"),
+        ];
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights,
+            &[&r_w[0], &r_w[1], &r_w[2]],
+            &sh_r,
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &mut scratch.prequant,
+            &mut r_batch,
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut r_batch,
+            seq_len,
+            vec_dim,
+            weights,
+            &[&r_b[0], &r_b[1], &r_b[2]],
+        )?;
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights,
+            &[&k_w[0], &k_w[1], &k_w[2]],
+            &sh_k,
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &mut scratch.prequant,
+            &mut k_batch,
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut k_batch,
+            seq_len,
+            vec_dim,
+            weights,
+            &[&k_b[0], &k_b[1], &k_b[2]],
+        )?;
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights,
+            &[&v_w[0], &v_w[1], &v_w[2]],
+            &sh_v,
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &mut scratch.prequant,
+            &mut v_batch,
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut v_batch,
+            seq_len,
+            vec_dim,
+            weights,
+            &[&v_b[0], &v_b[1], &v_b[2]],
+        )?;
+
+        let k_k = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &format!("blk.{layer}.time_mix_k_k"),
+                &format!("blk.{layer}.time_mix_k_k.weight"),
+                &format!("rwkv.blocks.{layer}.att.k_k"),
+            ],
+            vec_dim,
+        )?;
+        let k_a = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &format!("blk.{layer}.time_mix_k_a"),
+                &format!("blk.{layer}.time_mix_k_a.weight"),
+                &format!("rwkv.blocks.{layer}.att.k_a"),
+            ],
+            vec_dim,
+        )?;
+        let gn_w = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &format!("blk.{layer}.time_mix_ln.weight"),
+                &format!("rwkv.blocks.{layer}.att.ln_x.weight"),
+            ],
+            vec_dim,
+        )?;
+        let gn_b = if gn_w.is_some() {
+            cached_optional_f32_with(
+                cache,
+                weights,
+                &[
+                    &format!("blk.{layer}.time_mix_ln.bias"),
+                    &format!("rwkv.blocks.{layer}.att.ln_x.bias"),
+                ],
+                vec_dim,
+            )?
+        } else {
+            None
+        };
+        let r_k = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &format!("blk.{layer}.time_mix_r_k"),
+                &format!("blk.{layer}.time_mix_r_k.weight"),
+                &format!("rwkv.blocks.{layer}.att.r_k"),
+            ],
+            vec_dim,
+        )?;
+
+        let mut wkv_out_batch = vec![0.0_f32; total_v];
+        for tok_idx in 0..seq_len {
+            let h_range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
+            let v_range = tok_idx * vec_dim..(tok_idx + 1) * vec_dim;
+            scratch.r_vec[..vec_dim].copy_from_slice(&r_batch[v_range.clone()]);
+            scratch.k_vec[..vec_dim].copy_from_slice(&k_batch[v_range.clone()]);
+            scratch.v_vec[..vec_dim].copy_from_slice(&v_batch[v_range.clone()]);
+            scratch.shifted_w[..hidden_dim].copy_from_slice(&sh_w[h_range.clone()]);
+            scratch.shifted_v[..hidden_dim].copy_from_slice(&sh_v[h_range.clone()]);
+            scratch.shifted_a[..hidden_dim].copy_from_slice(&sh_a[h_range.clone()]);
+            scratch.shifted_g[..hidden_dim].copy_from_slice(&sh_g[h_range]);
+
+            if layer == 0 {
+                scratch.v_first[..vec_dim].copy_from_slice(&scratch.v_vec[..vec_dim]);
+                v_first_batch[v_range.clone()].copy_from_slice(&scratch.v_first[..vec_dim]);
+            } else {
+                scratch.v_first[..vec_dim].copy_from_slice(&v_first_batch[v_range.clone()]);
+                scratch.lora_out.resize(vec_dim, 0.0);
+                if Self::project_two_stage_lora(
+                    weights,
+                    &scratch.shifted_v[..hidden_dim],
+                    &[
+                        &format!("blk.{layer}.time_mix_v1.weight"),
+                        &format!("rwkv.blocks.{layer}.att.v1"),
+                    ],
+                    &[
+                        &format!("blk.{layer}.time_mix_v2.weight"),
+                        &format!("rwkv.blocks.{layer}.att.v2"),
+                    ],
+                    Some(&[
+                        &format!("blk.{layer}.time_mix_v0"),
+                        &format!("blk.{layer}.time_mix_v0.weight"),
+                        &format!("rwkv.blocks.{layer}.att.v0"),
+                    ]),
+                    cache,
+                    false,
+                    false,
+                    &mut scratch.lora_tmp,
+                    &mut scratch.lora_out[..vec_dim],
+                )? {
+                    for ((val, &v_first_elem), &nu) in scratch.v_vec[..vec_dim]
+                        .iter_mut()
+                        .zip(scratch.v_first[..vec_dim].iter())
+                        .zip(scratch.lora_out[..vec_dim].iter())
+                    {
+                        *val += (v_first_elem - *val) * sigmoid_f32(nu);
+                    }
+                }
+            }
+
+            Self::compute_authoritative_w_a_g(cache, layer, hidden_dim, vec_dim, weights, scratch)?;
+
+            if let Some(kk_slice) = k_k.as_deref() {
+                for head_idx in 0..n_heads {
+                    let range = head_idx * head_size..(head_idx + 1) * head_size;
+                    let mut sq_sum = 0.0_f32;
+                    for (&k_val, &kk_val) in scratch.k_vec[range.clone()]
+                        .iter()
+                        .zip(kk_slice[range.clone()].iter())
+                    {
+                        let prod = k_val * kk_val;
+                        sq_sum += prod * prod;
+                    }
+                    let inv_norm = 1.0_f32 / (sq_sum.sqrt().max(1e-12_f32));
+                    for ((dst_neg, dst_pos), ((&k_val, &kk_val), &a_val)) in scratch.k_neg_kk
+                        [range.clone()]
+                    .iter_mut()
+                    .zip(scratch.k_kk_a[range.clone()].iter_mut())
+                    .zip(
+                        scratch.k_vec[range.clone()]
+                            .iter()
+                            .zip(kk_slice[range.clone()].iter())
+                            .zip(scratch.a_vec[range.clone()].iter()),
+                    ) {
+                        let kk = k_val * kk_val * inv_norm;
+                        *dst_neg = -kk;
+                        *dst_pos = kk * a_val;
+                    }
+                }
+            } else {
+                for ((dst_neg, dst_pos), (&k_val, &a_val)) in scratch.k_neg_kk[..vec_dim]
+                    .iter_mut()
+                    .zip(scratch.k_kk_a[..vec_dim].iter_mut())
+                    .zip(
+                        scratch.k_vec[..vec_dim]
+                            .iter()
+                            .zip(scratch.a_vec[..vec_dim].iter()),
+                    )
+                {
+                    *dst_neg = -k_val;
+                    *dst_pos = k_val * a_val;
+                }
+            }
+            if let Some(ka_slice) = k_a.as_deref() {
+                for ((k_val, &a_val), &ka_val) in scratch.k_vec[..vec_dim]
+                    .iter_mut()
+                    .zip(scratch.a_vec[..vec_dim].iter())
+                    .zip(ka_slice.iter())
+                {
+                    *k_val *= 1.0_f32 + (a_val - 1.0_f32) * ka_val;
+                }
+            }
+
+            rwkv7_wkv_delta_rule_step_f32(
+                wkv_state,
+                &mut scratch.wkv_out[..vec_dim],
+                &scratch.r_vec[..vec_dim],
+                &scratch.w_decay[..vec_dim],
+                &scratch.k_vec[..vec_dim],
+                &scratch.v_vec[..vec_dim],
+                &scratch.k_neg_kk[..vec_dim],
+                &scratch.k_kk_a[..vec_dim],
+                n_heads,
+                head_size,
+            )?;
+
+            if let Some(gw) = gn_w.as_deref() {
+                for head_idx in 0..n_heads {
+                    let range = head_idx * head_size..(head_idx + 1) * head_size;
+                    let bias_slice = gn_b.as_deref().map(|b| &b[range.clone()]);
+                    layernorm_optional_bias(
+                        &mut scratch.ln_tmp[range.clone()],
+                        &scratch.wkv_out[range.clone()],
+                        Some(&gw[range.clone()]),
+                        bias_slice,
+                        RWKV7_GROUP_NORM_EPS,
+                    )?;
+                    scratch.wkv_out[range.clone()].copy_from_slice(&scratch.ln_tmp[range]);
+                }
+            }
+            if let Some(rk_slice) = r_k.as_deref() {
+                for head_idx in 0..n_heads {
+                    let range = head_idx * head_size..(head_idx + 1) * head_size;
+                    let mut bonus = 0.0_f32;
+                    for ((&r_val, &k_val), &rk_val) in scratch.r_vec[range.clone()]
+                        .iter()
+                        .zip(scratch.k_vec[range.clone()].iter())
+                        .zip(rk_slice[range.clone()].iter())
+                    {
+                        bonus += r_val * k_val * rk_val;
+                    }
+                    for (dst, &v_val) in scratch.wkv_out[range.clone()]
+                        .iter_mut()
+                        .zip(scratch.v_vec[range].iter())
+                    {
+                        *dst += bonus * v_val;
+                    }
+                }
+            }
+            for (dst, &gate) in scratch.wkv_out[..vec_dim]
+                .iter_mut()
+                .zip(scratch.g_vec[..vec_dim].iter())
+            {
+                *dst *= gate;
+            }
+            wkv_out_batch[v_range].copy_from_slice(&scratch.wkv_out[..vec_dim]);
+        }
+
+        let mut tm_out_batch = vec![0.0_f32; total_h];
+        let out_w = [
+            format!("blk.{layer}.time_mix_output.weight"),
+            format!("rwkv.blocks.{layer}.att.output.weight"),
+        ];
+        let out_b = [
+            format!("blk.{layer}.time_mix_output.bias"),
+            format!("rwkv.blocks.{layer}.att.output.bias"),
+        ];
+        scratch.prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights,
+            &[&out_w[0], &out_w[1]],
+            &wkv_out_batch,
+            seq_len,
+            vec_dim,
+            hidden_dim,
+            &mut scratch.prequant,
+            &mut tm_out_batch,
+        )?;
+        add_optional_bias_batch(
+            cache,
+            &mut tm_out_batch,
+            seq_len,
+            hidden_dim,
+            weights,
+            &[&out_b[0], &out_b[1]],
+        )?;
+        for (h, &o) in scratch.hidden_batch[..total_h]
+            .iter_mut()
+            .zip(tm_out_batch.iter())
+        {
+            *h += o;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched RWKV prefill layer executes batched/sequential time-mix then batched CMix GEMM"
     )]
     fn execute_prefill_layer(
         &self,
@@ -1434,34 +1875,27 @@ impl Rwkv7Recipe {
         scratch: &mut RwkvScratch,
     ) -> Result<(), K3Error> {
         let (hidden_dim, ffn_dim, n_heads, head_size) = self.effective_dims();
-        let vec_dim = n_heads * head_size;
         let (prev_both, wkv_state) = slot_buf.split_at_mut(2 * hidden_dim);
         let (prev_time_shift, prev_chan_shift) = prev_both.split_at_mut(hidden_dim);
 
-        for tok_idx in 0..seq_len {
-            let h_range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
-            scratch.hidden[..hidden_dim].copy_from_slice(&scratch.hidden_batch[h_range.clone()]);
-            if authoritative {
-                if layer > 0 {
-                    scratch.v_first[..vec_dim].copy_from_slice(
-                        &v_first_batch[tok_idx * vec_dim..(tok_idx + 1) * vec_dim],
-                    );
-                }
-                self.execute_time_mix_authoritative(
-                    cache,
-                    layer,
-                    n_heads,
-                    head_size,
-                    weights,
-                    prev_time_shift,
-                    wkv_state,
-                    scratch,
-                )?;
-                if layer == 0 {
-                    v_first_batch[tok_idx * vec_dim..(tok_idx + 1) * vec_dim]
-                        .copy_from_slice(&scratch.v_first[..vec_dim]);
-                }
-            } else {
+        if authoritative {
+            self.execute_time_mix_authoritative_prefill(
+                cache,
+                layer,
+                seq_len,
+                n_heads,
+                head_size,
+                weights,
+                v_first_batch,
+                prev_time_shift,
+                wkv_state,
+                scratch,
+            )?;
+        } else {
+            for tok_idx in 0..seq_len {
+                let h_range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
+                scratch.hidden[..hidden_dim]
+                    .copy_from_slice(&scratch.hidden_batch[h_range.clone()]);
                 self.execute_time_mix_compat(
                     cache,
                     layer,
@@ -1472,8 +1906,8 @@ impl Rwkv7Recipe {
                     wkv_state,
                     scratch,
                 )?;
+                scratch.hidden_batch[h_range].copy_from_slice(&scratch.hidden[..hidden_dim]);
             }
-            scratch.hidden_batch[h_range].copy_from_slice(&scratch.hidden[..hidden_dim]);
         }
 
         self.execute_channel_mix_prefill(

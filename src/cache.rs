@@ -215,6 +215,22 @@ pub(crate) struct RwkvCmLayerNames {
     pub(crate) rec: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct DenseAttnLayerNames {
+    pub(crate) norm_w: Arc<[f32]>,
+    pub(crate) q: String,
+    pub(crate) k: String,
+    pub(crate) v: String,
+    pub(crate) o: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct DenseFfnLayerNames {
+    pub(crate) gate: String,
+    pub(crate) up: String,
+    pub(crate) down: String,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CachedModelState {
     vectors_f32: RwLock<HashMap<String, Option<Arc<[f32]>>>>,
@@ -222,6 +238,8 @@ pub(crate) struct CachedModelState {
     layer_flags: RwLock<HashMap<usize, CachedLayerFlags>>,
     ssm_input_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
     ffn_norms: RwLock<HashMap<usize, Arc<[f32]>>>,
+    dense_attn_layers: RwLock<HashMap<usize, Arc<DenseAttnLayerNames>>>,
+    dense_ffn_layers: RwLock<HashMap<usize, Arc<DenseFfnLayerNames>>>,
     shortconv_layers: RwLock<HashMap<ShortConvCacheKey, Arc<ShortConvLayerParams>>>,
     mamba1_layers: RwLock<HashMap<Mamba1CacheKey, Arc<Mamba1LayerParams>>>,
     mamba2_layers: RwLock<HashMap<Mamba2CacheKey, Arc<Mamba2LayerParams>>>,
@@ -586,6 +604,46 @@ pub(crate) fn cached_rwkv_cm_names_with(
     }
     let names = compute()?;
     if let Ok(mut guard) = state.rwkv_cm_names.write() {
+        guard.insert(layer, Arc::clone(&names));
+    }
+    Ok(names)
+}
+
+pub(crate) fn cached_dense_attn_layer_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    compute: impl FnOnce() -> Result<Arc<DenseAttnLayerNames>, K3Error>,
+) -> Result<Arc<DenseAttnLayerNames>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.dense_attn_layers.read()
+        && let Some(names) = guard.get(&layer)
+    {
+        return Ok(Arc::clone(names));
+    }
+    let names = compute()?;
+    if let Ok(mut guard) = state.dense_attn_layers.write() {
+        guard.insert(layer, Arc::clone(&names));
+    }
+    Ok(names)
+}
+
+pub(crate) fn cached_dense_ffn_layer_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+    compute: impl FnOnce() -> Result<Arc<DenseFfnLayerNames>, K3Error>,
+) -> Result<Arc<DenseFfnLayerNames>, K3Error> {
+    let Some(state) = cache else {
+        return compute();
+    };
+    if let Ok(guard) = state.dense_ffn_layers.read()
+        && let Some(names) = guard.get(&layer)
+    {
+        return Ok(Arc::clone(names));
+    }
+    let names = compute()?;
+    if let Ok(mut guard) = state.dense_ffn_layers.write() {
         guard.insert(layer, Arc::clone(&names));
     }
     Ok(names)

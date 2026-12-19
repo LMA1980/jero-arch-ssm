@@ -693,10 +693,10 @@ fn mamba1_state_step_f32(
 ) {
     #[cfg(not(miri))]
     {
-        // Only fan out across rayon workers when the diagonal state scan is large enough to
-        // amortize per-layer barrier overhead (`mamba-2.8b-hf` has 81,920 floats/layer).
-        const CHANNELS_PER_TASK: usize = 256;
-        if d_inner.saturating_mul(d_state) >= 524_288 && rayon::current_num_threads() > 1 {
+        // Restore parallel fan-out for Mamba-1 diagonal state updates (`mamba-2.8b-hf` has
+        // `d_inner=5120, d_state=16` = 81,920 floats/layer across 64 layers = 5.24M exp/token).
+        const CHANNELS_PER_TASK: usize = 64;
+        if d_inner >= 256 && rayon::current_num_threads() > 1 {
             ssm_state
                 .par_chunks_mut(CHANNELS_PER_TASK * d_state)
                 .zip(out.par_chunks_mut(CHANNELS_PER_TASK))

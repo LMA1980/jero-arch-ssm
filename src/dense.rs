@@ -1,6 +1,8 @@
 //! Self-contained normalization, attention, `SwiGLU` FFN, `MoE` routing, reusable scratch buffers,
 //! and batched prefill helpers.
 
+use std::sync::Arc;
+
 use jero_core::{ExecutionContext, K3Error, ModelWeights, TensorView};
 use jero_kernels_rvv::{
     AttentionMaskConfig, BaselineKernel, RopeType, VectorKernel, apply_rope_inplace_with_layout,
@@ -9,14 +11,17 @@ use jero_kernels_rvv::{
 };
 
 use crate::cache::{
-    CachedLayerFlags, CachedModelState, cached_optional_f32_with, cached_required_f32_with,
+    CachedLayerFlags, CachedModelState, DenseAttnLayerNames, DenseFfnLayerNames,
+    cached_dense_attn_layer_with, cached_dense_ffn_layer_with, cached_optional_f32_with,
+    cached_required_f32_with,
 };
 use crate::weights::{
     OUTPUT_NORM_BIAS_CANDIDATES, OUTPUT_NORM_CANDIDATES, PrequantizedInput,
     add_bias_if_present_strict, add_optional_bias_batch, has_any_tensor,
     matmul_linear_batch_strict_with_prequant, matvec_any, project_linear_into_with_prequant,
-    project_lm_head_strict_with_prequant, resolve_expert_matrix_strict, resolve_optional_tensor,
-    resolve_required_tensor, tensor_bounds_err, validate_projection_view,
+    project_lm_head_strict_with_prequant, project_named_into_with_prequant,
+    resolve_expert_matrix_strict, resolve_optional_tensor, resolve_required_tensor,
+    tensor_bounds_err, validate_projection_view,
 };
 
 #[must_use]
@@ -408,21 +413,46 @@ pub(crate) fn run_dense_attention_branch_sublayer(
     scratch: &mut DenseScratch,
 ) -> Result<(), K3Error> {
     let hidden_dim = hidden.len();
-    let attn_norm_gguf = format!("blk.{layer}.attn_norm.weight");
-    let attn_norm_op = format!("blk.{layer}.operator_norm.weight");
-    let attn_norm_hf = format!("model.layers.{layer}.input_layernorm.weight");
-    let attn_norm_hf_op = format!("model.layers.{layer}.operator_norm.weight");
-    let attn_norm_w = cached_required_f32_with(
-        cache,
-        weights,
-        &[
-            &attn_norm_gguf,
-            &attn_norm_op,
-            &attn_norm_hf,
-            &attn_norm_hf_op,
-        ],
-        hidden_dim,
-    )?;
+    let attn_names = cached_dense_attn_layer_with(cache, layer, || {
+        let attn_norm_gguf = format!("blk.{layer}.attn_norm.weight");
+        let attn_norm_op = format!("blk.{layer}.operator_norm.weight");
+        let attn_norm_hf = format!("model.layers.{layer}.input_layernorm.weight");
+        let attn_norm_hf_op = format!("model.layers.{layer}.operator_norm.weight");
+        let norm_w = cached_required_f32_with(
+            cache,
+            weights,
+            &[
+                &attn_norm_gguf,
+                &attn_norm_op,
+                &attn_norm_hf,
+                &attn_norm_hf_op,
+            ],
+            hidden_dim,
+        )?;
+        let q_gguf = format!("blk.{layer}.attn_q.weight");
+        let q_hf = format!("model.layers.{layer}.self_attn.q_proj.weight");
+        let k_gguf = format!("blk.{layer}.attn_k.weight");
+        let k_hf = format!("model.layers.{layer}.self_attn.k_proj.weight");
+        let v_gguf = format!("blk.{layer}.attn_v.weight");
+        let v_hf = format!("model.layers.{layer}.self_attn.v_proj.weight");
+        let o_gguf = format!("blk.{layer}.attn_output.weight");
+        let o_hf = format!("model.layers.{layer}.self_attn.o_proj.weight");
+        Ok(Arc::new(DenseAttnLayerNames {
+            norm_w,
+            q: resolve_required_tensor(weights, &[&q_gguf, &q_hf])?
+                .name()
+                .to_owned(),
+            k: resolve_required_tensor(weights, &[&k_gguf, &k_hf])?
+                .name()
+                .to_owned(),
+            v: resolve_required_tensor(weights, &[&v_gguf, &v_hf])?
+                .name()
+                .to_owned(),
+            o: resolve_required_tensor(weights, &[&o_gguf, &o_hf])?
+                .name()
+                .to_owned(),
+        }))
+    })?;
 
     let head_d_even = even_head_dim(spec.head_dim);
     let n_q = spec.n_heads_q.max(1);
@@ -431,35 +461,31 @@ pub(crate) fn run_dense_attention_branch_sublayer(
     let kv_dim = n_kv * head_d_even;
     scratch.resize_single(hidden_dim, q_dim, kv_dim, spec.ffn_dim.max(4), head_d_even);
 
-    rmsnorm_standard(&mut scratch.norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
-
-    let q_gguf = format!("blk.{layer}.attn_q.weight");
-    let q_hf = format!("model.layers.{layer}.self_attn.q_proj.weight");
-    let k_gguf = format!("blk.{layer}.attn_k.weight");
-    let k_hf = format!("model.layers.{layer}.self_attn.k_proj.weight");
-    let v_gguf = format!("blk.{layer}.attn_v.weight");
-    let v_hf = format!("model.layers.{layer}.self_attn.v_proj.weight");
-    let o_gguf = format!("blk.{layer}.attn_output.weight");
-    let o_hf = format!("model.layers.{layer}.self_attn.o_proj.weight");
+    rmsnorm_standard(
+        &mut scratch.norm_hidden,
+        hidden,
+        &attn_names.norm_w,
+        spec.rms_eps,
+    )?;
 
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&q_gguf, &q_hf],
+        &attn_names.q,
         &scratch.norm_hidden,
         &mut scratch.prequant,
         &mut scratch.q,
     )?;
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&k_gguf, &k_hf],
+        &attn_names.k,
         &scratch.norm_hidden,
         &mut scratch.prequant,
         &mut scratch.k,
     )?;
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&v_gguf, &v_hf],
+        &attn_names.v,
         &scratch.norm_hidden,
         &mut scratch.prequant,
         &mut scratch.v,
@@ -589,9 +615,9 @@ pub(crate) fn run_dense_attention_branch_sublayer(
     }
 
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&o_gguf, &o_hf],
+        &attn_names.o,
         &scratch.attn_out,
         &mut scratch.prequant,
         &mut scratch.proj_attn,
@@ -1037,7 +1063,8 @@ pub(crate) fn run_dense_attention_prefill_with_rope_freqs(
 
 /// Evaluates a single-token dense `SwiGLU` FFN into `scratch.ffn_out`, sharing `PreQuantizedInput`
 /// across `gate` and `up` projections with zero heap allocations.
-pub(crate) fn run_dense_swiglu_ffn_into(
+pub(crate) fn run_dense_swiglu_ffn_cached(
+    cache: Option<&CachedModelState>,
     layer: usize,
     hidden_dim: usize,
     ffn_dim: usize,
@@ -1051,27 +1078,40 @@ pub(crate) fn run_dense_swiglu_ffn_into(
     scratch.act.resize(w_dim, 0.0);
     scratch.ffn_out.resize(hidden_dim, 0.0);
 
-    let gate_g = format!("blk.{layer}.ffn_gate.weight");
-    let gate_h = format!("model.layers.{layer}.mlp.gate_proj.weight");
-    let gate_h2 = format!("model.layers.{layer}.feed_forward.w1.weight");
-    let up_g = format!("blk.{layer}.ffn_up.weight");
-    let up_h = format!("model.layers.{layer}.mlp.up_proj.weight");
-    let up_h2 = format!("model.layers.{layer}.feed_forward.w3.weight");
-    let down_g = format!("blk.{layer}.ffn_down.weight");
-    let down_h = format!("model.layers.{layer}.mlp.down_proj.weight");
-    let down_h2 = format!("model.layers.{layer}.feed_forward.w2.weight");
+    let ffn_names = cached_dense_ffn_layer_with(cache, layer, || {
+        let gate_g = format!("blk.{layer}.ffn_gate.weight");
+        let gate_h = format!("model.layers.{layer}.mlp.gate_proj.weight");
+        let gate_h2 = format!("model.layers.{layer}.feed_forward.w1.weight");
+        let up_g = format!("blk.{layer}.ffn_up.weight");
+        let up_h = format!("model.layers.{layer}.mlp.up_proj.weight");
+        let up_h2 = format!("model.layers.{layer}.feed_forward.w3.weight");
+        let down_g = format!("blk.{layer}.ffn_down.weight");
+        let down_h = format!("model.layers.{layer}.mlp.down_proj.weight");
+        let down_h2 = format!("model.layers.{layer}.feed_forward.w2.weight");
+        Ok(Arc::new(DenseFfnLayerNames {
+            gate: resolve_required_tensor(weights, &[&gate_g, &gate_h, &gate_h2])?
+                .name()
+                .to_owned(),
+            up: resolve_required_tensor(weights, &[&up_g, &up_h, &up_h2])?
+                .name()
+                .to_owned(),
+            down: resolve_required_tensor(weights, &[&down_g, &down_h, &down_h2])?
+                .name()
+                .to_owned(),
+        }))
+    })?;
 
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&gate_g, &gate_h, &gate_h2],
+        &ffn_names.gate,
         norm_ffn_in,
         &mut scratch.prequant,
         &mut scratch.gate[..w_dim],
     )?;
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&up_g, &up_h, &up_h2],
+        &ffn_names.up,
         norm_ffn_in,
         &mut scratch.prequant,
         &mut scratch.up[..w_dim],
@@ -1082,12 +1122,31 @@ pub(crate) fn run_dense_swiglu_ffn_into(
         &scratch.up[..w_dim],
     )?;
     scratch.prequant.reset();
-    project_linear_into_with_prequant(
+    project_named_into_with_prequant(
         weights,
-        &[&down_g, &down_h, &down_h2],
+        &ffn_names.down,
         &scratch.act[..w_dim],
         &mut scratch.prequant,
         &mut scratch.ffn_out[..hidden_dim],
+    )
+}
+
+pub(crate) fn run_dense_swiglu_ffn_into(
+    layer: usize,
+    hidden_dim: usize,
+    ffn_dim: usize,
+    norm_ffn_in: &[f32],
+    weights: &dyn ModelWeights,
+    scratch: &mut DenseScratch,
+) -> Result<(), K3Error> {
+    run_dense_swiglu_ffn_cached(
+        None,
+        layer,
+        hidden_dim,
+        ffn_dim,
+        norm_ffn_in,
+        weights,
+        scratch,
     )
 }
 
