@@ -464,11 +464,23 @@ fn build_hybrid_weights(schedule: &[HybridLayerKind], d: HybridTestDims) -> Dete
     w
 }
 
-/// Asserts exact bit-identity natively and tight ULP parity under Miri float-jitter testing.
+/// Asserts exact bit-identity natively (allowing 1-ULP `Accelerate`/`NEON` FMA rounding on macOS
+/// `aarch64`) and tight ULP parity under Miri float-jitter testing.
 fn assert_parity_slices(lhs: &[f32], rhs: &[f32]) {
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
     {
         assert_eq!(lhs, rhs);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    {
+        assert_eq!(lhs.len(), rhs.len());
+        for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+            let tol = a.abs().max(b.abs()).max(1.0) * 1e-6;
+            assert!(
+                (a - b).abs() <= tol,
+                "parity mismatch at index {idx}: lhs={a} rhs={b} (tol={tol})"
+            );
+        }
     }
     #[cfg(miri)]
     {

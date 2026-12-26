@@ -7,9 +7,9 @@ use jero_kernels_rvv::{rwkv_token_shift_lerp_f32, rwkv7_wkv_delta_rule_step_f32,
 
 use crate::arena::PingPongRecurrentArena;
 use crate::cache::{
-    CachedModelState, RwkvCmLayerNames, cached_is_rwkv7_authoritative_with,
-    cached_optional_f32_with, cached_required_f32_with, cached_rwkv_cm_names_with, model_cache_for,
-    with_tls_scratch,
+    CachedModelState, Rwkv7LayerNames, RwkvCmLayerNames, cached_is_rwkv7_authoritative_with,
+    cached_optional_f32_with, cached_required_f32_with, cached_rwkv_cm_names_with,
+    cached_rwkv7_names_with, model_cache_for, with_tls_scratch,
 };
 use crate::dense::{
     finalize_scaled_logits_with_prequant, layernorm_optional_bias, rmsnorm_standard,
@@ -18,8 +18,8 @@ use crate::dense::{
 use crate::weights::{
     PrequantizedInput, add_bias_if_present_strict, add_optional_bias_batch, embed_token_into,
     has_any_tensor, is_supported_quant, matmul_linear_batch_strict_with_prequant,
-    project_linear_into, project_linear_into_with_prequant, project_named_into_with_prequant,
-    resolve_optional_tensor, resolve_required_tensor, tensor_bounds_err,
+    project_linear_into_with_prequant, project_named_into_with_prequant, resolve_optional_tensor,
+    resolve_required_tensor, tensor_bounds_err,
 };
 
 const RWKV7_DECAY_SCALE: f32 = -0.606_530_66;
@@ -77,6 +77,22 @@ struct RwkvScratch {
     lora_out: Vec<f32>,
     norm_final: Vec<f32>,
     slot_buf: Vec<f32>,
+    prefill_sh_r: Vec<f32>,
+    prefill_sh_w: Vec<f32>,
+    prefill_sh_k: Vec<f32>,
+    prefill_sh_v: Vec<f32>,
+    prefill_sh_a: Vec<f32>,
+    prefill_sh_g: Vec<f32>,
+    prefill_r_batch: Vec<f32>,
+    prefill_k_batch: Vec<f32>,
+    prefill_v_batch: Vec<f32>,
+    prefill_nu_batch: Vec<f32>,
+    prefill_w_decay_batch: Vec<f32>,
+    prefill_a_batch: Vec<f32>,
+    prefill_g_batch: Vec<f32>,
+    prefill_wkv_out_batch: Vec<f32>,
+    prefill_tm_out_batch: Vec<f32>,
+    prefill_lora_mid: Vec<f32>,
     prequant: PrequantizedInput,
 }
 
@@ -122,6 +138,23 @@ impl RwkvScratch {
         self.shifted_batch.resize(seq_len * hidden_dim, 0.0);
         self.cm_k.resize(seq_len * ffn_dim, 0.0);
         self.cm_v.resize(seq_len * hidden_dim, 0.0);
+        let total_h = seq_len * hidden_dim;
+        let total_v = seq_len * vec_dim;
+        self.prefill_sh_r.resize(total_h, 0.0);
+        self.prefill_sh_w.resize(total_h, 0.0);
+        self.prefill_sh_k.resize(total_h, 0.0);
+        self.prefill_sh_v.resize(total_h, 0.0);
+        self.prefill_sh_a.resize(total_h, 0.0);
+        self.prefill_sh_g.resize(total_h, 0.0);
+        self.prefill_r_batch.resize(total_v, 0.0);
+        self.prefill_k_batch.resize(total_v, 0.0);
+        self.prefill_v_batch.resize(total_v, 0.0);
+        self.prefill_nu_batch.resize(total_v, 0.0);
+        self.prefill_w_decay_batch.resize(total_v, 0.0);
+        self.prefill_a_batch.resize(total_v, 0.0);
+        self.prefill_g_batch.resize(total_v, 0.0);
+        self.prefill_wkv_out_batch.resize(total_v, 0.0);
+        self.prefill_tm_out_batch.resize(total_h, 0.0);
     }
 }
 
@@ -253,17 +286,15 @@ impl Rwkv7Recipe {
 
     fn resolve_lerp_vectors(
         cache: Option<&CachedModelState>,
-        layer: usize,
+        names: &Rwkv7LayerNames,
         hidden_dim: usize,
         weights: &dyn ModelWeights,
     ) -> Result<RwkvLerpSet, K3Error> {
-        let fused_gguf = format!("blk.{layer}.time_mix_lerp_fused.weight");
-        let fused_hf = format!("rwkv.blocks.{layer}.att.lerp_fused.weight");
-        if let Some(fused_view) = resolve_optional_tensor(weights, &[&fused_gguf, &fused_hf])? {
+        let fused_cands = [names.lerp_fused[0].as_str(), names.lerp_fused[1].as_str()];
+        if let Some(fused_view) = resolve_optional_tensor(weights, &fused_cands)? {
             let elems = fused_view.num_elements();
             if elems == 6 * hidden_dim || elems == 5 * hidden_dim {
-                let fused =
-                    cached_required_f32_with(cache, weights, &[&fused_gguf, &fused_hf], elems)?;
+                let fused = cached_required_f32_with(cache, weights, &fused_cands, elems)?;
                 // `convert_hf_to_gguf.py` stacks `[w, k, v, r, g (, a)]` row-wise.
                 let slice_row = |row: usize| -> Arc<[f32]> {
                     Arc::from(&fused[row * hidden_dim..(row + 1) * hidden_dim])
@@ -295,36 +326,24 @@ impl Rwkv7Recipe {
             ));
         }
 
-        let load_axis = |gguf_suffix: &str,
-                         hf_suffix: &str,
-                         fallback: Option<&Arc<[f32]>>|
-         -> Result<Arc<[f32]>, K3Error> {
-            let g_name = format!("blk.{layer}.{gguf_suffix}");
-            let hf_name = format!("rwkv.blocks.{layer}.{hf_suffix}");
-            let lerp_name = format!(
-                "blk.{layer}.time_mix_lerp_{}.weight",
-                gguf_suffix.trim_start_matches("time_mix_x_")
-            );
-            if let Some(vec) = cached_optional_f32_with(
-                cache,
-                weights,
-                &[&g_name, &hf_name, &lerp_name],
-                hidden_dim,
-            )? {
-                return Ok(vec);
-            }
-            if let Some(fb) = fallback {
-                return Ok(Arc::clone(fb));
-            }
-            cached_required_f32_with(cache, weights, &[&g_name, &hf_name], hidden_dim)
-        };
+        let load_axis =
+            |cands: &[String; 3], fallback: Option<&Arc<[f32]>>| -> Result<Arc<[f32]>, K3Error> {
+                let refs = [cands[0].as_str(), cands[1].as_str(), cands[2].as_str()];
+                if let Some(vec) = cached_optional_f32_with(cache, weights, &refs, hidden_dim)? {
+                    return Ok(vec);
+                }
+                if let Some(fb) = fallback {
+                    return Ok(Arc::clone(fb));
+                }
+                cached_required_f32_with(cache, weights, &refs[..2], hidden_dim)
+            };
 
-        let receptance = load_axis("time_mix_x_r", "att.x_r", None)?;
-        let decay = load_axis("time_mix_x_w", "att.x_w", Some(&receptance))?;
-        let key = load_axis("time_mix_x_k", "att.x_k", Some(&receptance))?;
-        let value = load_axis("time_mix_x_v", "att.x_v", Some(&receptance))?;
-        let iclr = load_axis("time_mix_x_a", "att.x_a", Some(&receptance))?;
-        let gate = load_axis("time_mix_x_g", "att.x_g", Some(&receptance))?;
+        let receptance = load_axis(&names.x_r, None)?;
+        let decay = load_axis(&names.x_w, Some(&receptance))?;
+        let key = load_axis(&names.x_k, Some(&receptance))?;
+        let value = load_axis(&names.x_v, Some(&receptance))?;
+        let iclr = load_axis(&names.x_a, Some(&receptance))?;
+        let gate = load_axis(&names.x_g, Some(&receptance))?;
         Ok(RwkvLerpSet {
             receptance,
             decay,
@@ -333,6 +352,55 @@ impl Rwkv7Recipe {
             iclr,
             gate,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "authoritative RWKV-6/7 batched LoRA projection resolves rank dynamically from checkpoint view"
+    )]
+    fn project_two_stage_lora_batch(
+        weights: &dyn ModelWeights,
+        inputs: &[f32],
+        seq_len: usize,
+        in_dim: usize,
+        out_dim: usize,
+        w1_cands: &[&str],
+        w2_cands: &[&str],
+        bias_cands: Option<&[&str]>,
+        cache: Option<&CachedModelState>,
+        use_tanh_mid: bool,
+        use_sigmoid_mid: bool,
+        lora_mid: &mut Vec<f32>,
+        prequant: &mut PrequantizedInput,
+        out: &mut [f32],
+    ) -> Result<bool, K3Error> {
+        let Some(w1_view) = resolve_optional_tensor(weights, w1_cands)? else {
+            return Ok(false);
+        };
+        let rank = lora_rank_for_w1(&w1_view, in_dim)?;
+        lora_mid.resize(seq_len * rank, 0.0);
+        let mid = &mut lora_mid[..seq_len * rank];
+        prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights, w1_cands, inputs, seq_len, in_dim, rank, prequant, mid,
+        )?;
+        if use_tanh_mid {
+            for val in mid.iter_mut() {
+                *val = val.tanh();
+            }
+        } else if use_sigmoid_mid {
+            for val in mid.iter_mut() {
+                *val = sigmoid_f32(*val);
+            }
+        }
+        prequant.reset();
+        matmul_linear_batch_strict_with_prequant(
+            weights, w2_cands, mid, seq_len, rank, out_dim, prequant, out,
+        )?;
+        if let Some(bias_names) = bias_cands {
+            add_optional_bias_batch(cache, out, seq_len, out_dim, weights, bias_names)?;
+        }
+        Ok(true)
     }
 
     #[expect(
@@ -349,6 +417,7 @@ impl Rwkv7Recipe {
         use_tanh_mid: bool,
         use_sigmoid_mid: bool,
         lora_tmp: &mut Vec<f32>,
+        prequant: &mut PrequantizedInput,
         out: &mut [f32],
     ) -> Result<bool, K3Error> {
         let Some(w1_view) = resolve_optional_tensor(weights, w1_cands)? else {
@@ -356,7 +425,14 @@ impl Rwkv7Recipe {
         };
         let rank = lora_rank_for_w1(&w1_view, input.len())?;
         lora_tmp.resize(rank, 0.0);
-        project_linear_into(weights, w1_cands, input, &mut lora_tmp[..rank])?;
+        prequant.reset();
+        project_linear_into_with_prequant(
+            weights,
+            w1_cands,
+            input,
+            prequant,
+            &mut lora_tmp[..rank],
+        )?;
         if use_tanh_mid {
             for val in &mut lora_tmp[..rank] {
                 *val = val.tanh();
@@ -366,7 +442,8 @@ impl Rwkv7Recipe {
                 *val = sigmoid_f32(*val);
             }
         }
-        project_linear_into(weights, w2_cands, &lora_tmp[..rank], out)?;
+        prequant.reset();
+        project_linear_into_with_prequant(weights, w2_cands, &lora_tmp[..rank], prequant, out)?;
         if let Some(bias_names) = bias_cands {
             add_bias_if_present_strict(cache, out, weights, bias_names)?;
         }
@@ -379,9 +456,11 @@ impl Rwkv7Recipe {
         weight_cands: &[&str],
         bias_cands: &[&str],
         input: &[f32],
+        prequant: &mut PrequantizedInput,
         out: &mut [f32],
     ) -> Result<(), K3Error> {
-        project_linear_into(weights, weight_cands, input, out)?;
+        prequant.reset();
+        project_linear_into_with_prequant(weights, weight_cands, input, prequant, out)?;
         add_bias_if_present_strict(cache, out, weights, bias_cands)
     }
 
@@ -405,12 +484,14 @@ impl Rwkv7Recipe {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "authoritative RWKV-7 ln1/lerp/rkv stage computes 6 shifts, R/K/V with biases, and v_first gate"
     )]
     fn apply_authoritative_lerp_and_rkv(
         &self,
         cache: Option<&CachedModelState>,
+        names: &Rwkv7LayerNames,
         layer: usize,
         vec_dim: usize,
         weights: &dyn ModelWeights,
@@ -422,108 +503,243 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.attn_norm.weight"),
-                &format!("blk.{layer}.ln1.weight"),
-                &format!("rwkv.blocks.{layer}.ln1.weight"),
+                names.attn_norm_w[0].as_str(),
+                names.attn_norm_w[1].as_str(),
+                names.attn_norm_w[2].as_str(),
             ],
             Some(&[
-                &format!("blk.{layer}.attn_norm.bias"),
-                &format!("blk.{layer}.ln1.bias"),
-                &format!("rwkv.blocks.{layer}.ln1.bias"),
+                names.attn_norm_b[0].as_str(),
+                names.attn_norm_b[1].as_str(),
+                names.attn_norm_b[2].as_str(),
             ]),
             &scratch.hidden[..hidden_dim],
             &mut scratch.x_norm[..hidden_dim],
             self.rms_eps,
         )?;
 
-        let lerps = Self::resolve_lerp_vectors(cache, layer, hidden_dim, weights)?;
+        let lerps = Self::resolve_lerp_vectors(cache, names, hidden_dim, weights)?;
         let x_norm = &scratch.x_norm[..hidden_dim];
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.receptance,
-            &mut scratch.shifted_r[..hidden_dim],
-        )?;
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.decay,
-            &mut scratch.shifted_w[..hidden_dim],
-        )?;
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.key,
-            &mut scratch.shifted_k[..hidden_dim],
-        )?;
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.value,
-            &mut scratch.shifted_v[..hidden_dim],
-        )?;
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.iclr,
-            &mut scratch.shifted_a[..hidden_dim],
-        )?;
-        rwkv_token_shift_lerp_f32(
-            prev_time_shift,
-            x_norm,
-            &lerps.gate,
-            &mut scratch.shifted_g[..hidden_dim],
-        )?;
-        prev_time_shift.copy_from_slice(x_norm);
+        for i in 0..hidden_dim {
+            let prev = prev_time_shift[i];
+            let cur = x_norm[i];
+            let diff = prev - cur;
+            scratch.shifted_r[i] = cur + diff * lerps.receptance[i];
+            scratch.shifted_w[i] = cur + diff * lerps.decay[i];
+            scratch.shifted_k[i] = cur + diff * lerps.key[i];
+            scratch.shifted_v[i] = cur + diff * lerps.value[i];
+            scratch.shifted_a[i] = cur + diff * lerps.iclr[i];
+            scratch.shifted_g[i] = cur + diff * lerps.gate[i];
+            prev_time_shift[i] = cur;
+        }
 
-        Self::project_vec_with_optional_bias(
-            cache,
-            weights,
-            &[
-                &format!("blk.{layer}.time_mix_receptance.weight"),
-                &format!("blk.{layer}.time_mix_r.weight"),
-                &format!("rwkv.blocks.{layer}.att.receptance.weight"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_receptance.bias"),
-                &format!("blk.{layer}.time_mix_r.bias"),
-                &format!("rwkv.blocks.{layer}.att.receptance.bias"),
-            ],
-            &scratch.shifted_r[..hidden_dim],
-            &mut scratch.r_vec[..vec_dim],
-        )?;
-        Self::project_vec_with_optional_bias(
-            cache,
-            weights,
-            &[
-                &format!("blk.{layer}.time_mix_key.weight"),
-                &format!("blk.{layer}.time_mix_k.weight"),
-                &format!("rwkv.blocks.{layer}.att.key.weight"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_key.bias"),
-                &format!("blk.{layer}.time_mix_k.bias"),
-                &format!("rwkv.blocks.{layer}.att.key.bias"),
-            ],
-            &scratch.shifted_k[..hidden_dim],
-            &mut scratch.k_vec[..vec_dim],
-        )?;
-        Self::project_vec_with_optional_bias(
-            cache,
-            weights,
-            &[
-                &format!("blk.{layer}.time_mix_value.weight"),
-                &format!("blk.{layer}.time_mix_v.weight"),
-                &format!("rwkv.blocks.{layer}.att.value.weight"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_value.bias"),
-                &format!("blk.{layer}.time_mix_v.bias"),
-                &format!("rwkv.blocks.{layer}.att.value.bias"),
-            ],
-            &scratch.shifted_v[..hidden_dim],
-            &mut scratch.v_vec[..vec_dim],
-        )?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+        let rkv_grouped = {
+            if hidden_dim % 32 == 0
+                && let (Some(wr), Some(wk), Some(wv)) = (
+                    resolve_optional_tensor(
+                        weights,
+                        &[
+                            names.r_w[0].as_str(),
+                            names.r_w[1].as_str(),
+                            names.r_w[2].as_str(),
+                        ],
+                    )?,
+                    resolve_optional_tensor(
+                        weights,
+                        &[
+                            names.k_w[0].as_str(),
+                            names.k_w[1].as_str(),
+                            names.k_w[2].as_str(),
+                        ],
+                    )?,
+                    resolve_optional_tensor(
+                        weights,
+                        &[
+                            names.v_w[0].as_str(),
+                            names.v_w[1].as_str(),
+                            names.v_w[2].as_str(),
+                        ],
+                    )?,
+                )
+                && matches!(
+                    wr.quant(),
+                    QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q5_0
+                )
+                && wk.quant() == wr.quant()
+                && wv.quant() == wr.quant()
+                && crate::weights::validate_projection_view(&wr, vec_dim, hidden_dim).is_ok()
+                && crate::weights::validate_projection_view(&wk, vec_dim, hidden_dim).is_ok()
+                && crate::weights::validate_projection_view(&wv, vec_dim, hidden_dim).is_ok()
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_r[..hidden_dim])
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_k[..hidden_dim])
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_v[..hidden_dim])
+            {
+                let n_blk = hidden_dim / 32;
+                if n_blk <= 128 {
+                    let mut q8_r = [jero_kernels_rvv::BlockQ8_0::ZERO; 128];
+                    let mut q8_k = [jero_kernels_rvv::BlockQ8_0::ZERO; 128];
+                    let mut q8_v = [jero_kernels_rvv::BlockQ8_0::ZERO; 128];
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_r[..hidden_dim],
+                        &mut q8_r[..n_blk],
+                    )?;
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_k[..hidden_dim],
+                        &mut q8_k[..n_blk],
+                    )?;
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_v[..hidden_dim],
+                        &mut q8_v[..n_blk],
+                    )?;
+                    let mut specs = [
+                        (
+                            &mut scratch.r_vec[..vec_dim],
+                            wr.as_bytes(),
+                            vec_dim,
+                            &q8_r[..n_blk],
+                        ),
+                        (
+                            &mut scratch.k_vec[..vec_dim],
+                            wk.as_bytes(),
+                            vec_dim,
+                            &q8_k[..n_blk],
+                        ),
+                        (
+                            &mut scratch.v_vec[..vec_dim],
+                            wv.as_bytes(),
+                            vec_dim,
+                            &q8_v[..n_blk],
+                        ),
+                    ];
+                    jero_kernels_rvv::gemv_multi_input_q8_0_group(&mut specs, wr.quant())?;
+                } else {
+                    let mut q8_r = vec![jero_kernels_rvv::BlockQ8_0::ZERO; n_blk];
+                    let mut q8_k = vec![jero_kernels_rvv::BlockQ8_0::ZERO; n_blk];
+                    let mut q8_v = vec![jero_kernels_rvv::BlockQ8_0::ZERO; n_blk];
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_r[..hidden_dim],
+                        &mut q8_r,
+                    )?;
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_k[..hidden_dim],
+                        &mut q8_k,
+                    )?;
+                    jero_kernels_rvv::quantize_row_q8_0_f32(
+                        &scratch.shifted_v[..hidden_dim],
+                        &mut q8_v,
+                    )?;
+                    let mut specs = [
+                        (
+                            &mut scratch.r_vec[..vec_dim],
+                            wr.as_bytes(),
+                            vec_dim,
+                            q8_r.as_slice(),
+                        ),
+                        (
+                            &mut scratch.k_vec[..vec_dim],
+                            wk.as_bytes(),
+                            vec_dim,
+                            q8_k.as_slice(),
+                        ),
+                        (
+                            &mut scratch.v_vec[..vec_dim],
+                            wv.as_bytes(),
+                            vec_dim,
+                            q8_v.as_slice(),
+                        ),
+                    ];
+                    jero_kernels_rvv::gemv_multi_input_q8_0_group(&mut specs, wr.quant())?;
+                }
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.r_vec[..vec_dim],
+                    weights,
+                    &[
+                        names.r_b[0].as_str(),
+                        names.r_b[1].as_str(),
+                        names.r_b[2].as_str(),
+                    ],
+                )?;
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.k_vec[..vec_dim],
+                    weights,
+                    &[
+                        names.k_b[0].as_str(),
+                        names.k_b[1].as_str(),
+                        names.k_b[2].as_str(),
+                    ],
+                )?;
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.v_vec[..vec_dim],
+                    weights,
+                    &[
+                        names.v_b[0].as_str(),
+                        names.v_b[1].as_str(),
+                        names.v_b[2].as_str(),
+                    ],
+                )?;
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+        let rkv_grouped = false;
+        if !rkv_grouped {
+            Self::project_vec_with_optional_bias(
+                cache,
+                weights,
+                &[
+                    names.r_w[0].as_str(),
+                    names.r_w[1].as_str(),
+                    names.r_w[2].as_str(),
+                ],
+                &[
+                    names.r_b[0].as_str(),
+                    names.r_b[1].as_str(),
+                    names.r_b[2].as_str(),
+                ],
+                &scratch.shifted_r[..hidden_dim],
+                &mut scratch.prequant,
+                &mut scratch.r_vec[..vec_dim],
+            )?;
+            Self::project_vec_with_optional_bias(
+                cache,
+                weights,
+                &[
+                    names.k_w[0].as_str(),
+                    names.k_w[1].as_str(),
+                    names.k_w[2].as_str(),
+                ],
+                &[
+                    names.k_b[0].as_str(),
+                    names.k_b[1].as_str(),
+                    names.k_b[2].as_str(),
+                ],
+                &scratch.shifted_k[..hidden_dim],
+                &mut scratch.prequant,
+                &mut scratch.k_vec[..vec_dim],
+            )?;
+            Self::project_vec_with_optional_bias(
+                cache,
+                weights,
+                &[
+                    names.v_w[0].as_str(),
+                    names.v_w[1].as_str(),
+                    names.v_w[2].as_str(),
+                ],
+                &[
+                    names.v_b[0].as_str(),
+                    names.v_b[1].as_str(),
+                    names.v_b[2].as_str(),
+                ],
+                &scratch.shifted_v[..hidden_dim],
+                &mut scratch.prequant,
+                &mut scratch.v_vec[..vec_dim],
+            )?;
+        }
 
         if layer == 0 {
             scratch.v_first[..vec_dim].copy_from_slice(&scratch.v_vec[..vec_dim]);
@@ -532,23 +748,18 @@ impl Rwkv7Recipe {
             if Self::project_two_stage_lora(
                 weights,
                 &scratch.shifted_v[..hidden_dim],
-                &[
-                    &format!("blk.{layer}.time_mix_v1.weight"),
-                    &format!("rwkv.blocks.{layer}.att.v1"),
-                ],
-                &[
-                    &format!("blk.{layer}.time_mix_v2.weight"),
-                    &format!("rwkv.blocks.{layer}.att.v2"),
-                ],
+                &[names.v1[0].as_str(), names.v1[1].as_str()],
+                &[names.v2[0].as_str(), names.v2[1].as_str()],
                 Some(&[
-                    &format!("blk.{layer}.time_mix_v0"),
-                    &format!("blk.{layer}.time_mix_v0.weight"),
-                    &format!("rwkv.blocks.{layer}.att.v0"),
+                    names.v0[0].as_str(),
+                    names.v0[1].as_str(),
+                    names.v0[2].as_str(),
                 ]),
                 cache,
                 false,
                 false,
                 &mut scratch.lora_tmp,
+                &mut scratch.prequant,
                 &mut scratch.lora_out[..vec_dim],
             )? {
                 for ((val, &v_first_elem), &nu) in scratch.v_vec[..vec_dim]
@@ -569,32 +780,138 @@ impl Rwkv7Recipe {
     )]
     fn compute_authoritative_w_a_g(
         cache: Option<&CachedModelState>,
-        layer: usize,
+        names: &Rwkv7LayerNames,
         hidden_dim: usize,
         vec_dim: usize,
         weights: &dyn ModelWeights,
         scratch: &mut RwkvScratch,
     ) -> Result<(), K3Error> {
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        {
+            if let (Some(w1_v), Some(a1_v), Some(g1_v)) = (
+                resolve_optional_tensor(weights, &[names.w1[0].as_str(), names.w1[1].as_str()])?,
+                resolve_optional_tensor(weights, &[names.a1[0].as_str(), names.a1[1].as_str()])?,
+                resolve_optional_tensor(weights, &[names.g1[0].as_str(), names.g1[1].as_str()])?,
+            ) && w1_v.quant() == QuantType::BF16
+                && a1_v.quant() == QuantType::BF16
+                && g1_v.quant() == QuantType::BF16
+                && let (Ok(rw), Ok(ra), Ok(rg)) = (
+                    lora_rank_for_w1(&w1_v, hidden_dim),
+                    lora_rank_for_w1(&a1_v, hidden_dim),
+                    lora_rank_for_w1(&g1_v, hidden_dim),
+                )
+                && rw <= 512
+                && ra <= 512
+                && rg <= 512
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_w[..hidden_dim])
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_a[..hidden_dim])
+                && jero_kernels_rvv::is_f32_slice_finite_fast(&scratch.shifted_g[..hidden_dim])
+            {
+                let mut w_mid = [0.0_f32; 512];
+                let mut a_mid = [0.0_f32; 512];
+                let mut g_mid = [0.0_f32; 512];
+                let mut specs = [
+                    (
+                        &mut w_mid[..rw],
+                        w1_v.as_bytes(),
+                        rw,
+                        &scratch.shifted_w[..hidden_dim],
+                    ),
+                    (
+                        &mut a_mid[..ra],
+                        a1_v.as_bytes(),
+                        ra,
+                        &scratch.shifted_a[..hidden_dim],
+                    ),
+                    (
+                        &mut g_mid[..rg],
+                        g1_v.as_bytes(),
+                        rg,
+                        &scratch.shifted_g[..hidden_dim],
+                    ),
+                ];
+                jero_kernels_rvv::gemv_multi_input_bf16_group(&mut specs, hidden_dim)?;
+                for val in &mut w_mid[..rw] {
+                    *val = val.tanh();
+                }
+                scratch.prequant.reset();
+                project_linear_into_with_prequant(
+                    weights,
+                    &[names.w2[0].as_str(), names.w2[1].as_str()],
+                    &w_mid[..rw],
+                    &mut scratch.prequant,
+                    &mut scratch.w_decay[..vec_dim],
+                )?;
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.w_decay[..vec_dim],
+                    weights,
+                    &[
+                        names.w0[0].as_str(),
+                        names.w0[1].as_str(),
+                        names.w0[2].as_str(),
+                    ],
+                )?;
+                for decay in &mut scratch.w_decay[..vec_dim] {
+                    *decay = (RWKV7_DECAY_SCALE * sigmoid_f32(*decay))
+                        .exp()
+                        .clamp(0.0, 0.9999);
+                }
+                scratch.prequant.reset();
+                project_linear_into_with_prequant(
+                    weights,
+                    &[names.a2[0].as_str(), names.a2[1].as_str()],
+                    &a_mid[..ra],
+                    &mut scratch.prequant,
+                    &mut scratch.a_vec[..vec_dim],
+                )?;
+                add_bias_if_present_strict(
+                    cache,
+                    &mut scratch.a_vec[..vec_dim],
+                    weights,
+                    &[
+                        names.a0[0].as_str(),
+                        names.a0[1].as_str(),
+                        names.a0[2].as_str(),
+                    ],
+                )?;
+                for iclr in &mut scratch.a_vec[..vec_dim] {
+                    *iclr = sigmoid_f32(*iclr);
+                }
+                for val in &mut g_mid[..rg] {
+                    *val = sigmoid_f32(*val);
+                }
+                scratch.prequant.reset();
+                project_linear_into_with_prequant(
+                    weights,
+                    &[names.g2[0].as_str(), names.g2[1].as_str()],
+                    &g_mid[..rg],
+                    &mut scratch.prequant,
+                    &mut scratch.g_vec[..vec_dim],
+                )?;
+                return Ok(());
+            }
+        }
         if Self::project_two_stage_lora(
             weights,
             &scratch.shifted_w[..hidden_dim],
-            &[
-                &format!("blk.{layer}.time_mix_w1.weight"),
-                &format!("rwkv.blocks.{layer}.att.w1"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_w2.weight"),
-                &format!("rwkv.blocks.{layer}.att.w2"),
-            ],
+            &[names.w1[0].as_str(), names.w1[1].as_str()],
+            &[names.w2[0].as_str(), names.w2[1].as_str()],
             Some(&[
-                &format!("blk.{layer}.time_mix_w0"),
-                &format!("blk.{layer}.time_mix_w0.weight"),
-                &format!("rwkv.blocks.{layer}.att.w0"),
+                names.w0[0].as_str(),
+                names.w0[1].as_str(),
+                names.w0[2].as_str(),
             ]),
             cache,
             true,
             false,
             &mut scratch.lora_tmp,
+            &mut scratch.prequant,
             &mut scratch.w_decay[..vec_dim],
         )? {
             for decay in &mut scratch.w_decay[..vec_dim] {
@@ -603,13 +920,12 @@ impl Rwkv7Recipe {
                     .clamp(0.0, 0.9999);
             }
         } else {
-            project_linear_into(
+            scratch.prequant.reset();
+            project_linear_into_with_prequant(
                 weights,
-                &[
-                    &format!("blk.{layer}.time_mix_w.weight"),
-                    &format!("rwkv.blocks.{layer}.att.w.weight"),
-                ],
+                &[names.w_fb[0].as_str(), names.w_fb[1].as_str()],
                 &scratch.shifted_w[..hidden_dim],
+                &mut scratch.prequant,
                 &mut scratch.w_decay[..vec_dim],
             )?;
             for decay in &mut scratch.w_decay[..vec_dim] {
@@ -622,23 +938,18 @@ impl Rwkv7Recipe {
         if Self::project_two_stage_lora(
             weights,
             &scratch.shifted_a[..hidden_dim],
-            &[
-                &format!("blk.{layer}.time_mix_a1.weight"),
-                &format!("rwkv.blocks.{layer}.att.a1"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_a2.weight"),
-                &format!("rwkv.blocks.{layer}.att.a2"),
-            ],
+            &[names.a1[0].as_str(), names.a1[1].as_str()],
+            &[names.a2[0].as_str(), names.a2[1].as_str()],
             Some(&[
-                &format!("blk.{layer}.time_mix_a0"),
-                &format!("blk.{layer}.time_mix_a0.weight"),
-                &format!("rwkv.blocks.{layer}.att.a0"),
+                names.a0[0].as_str(),
+                names.a0[1].as_str(),
+                names.a0[2].as_str(),
             ]),
             cache,
             false,
             false,
             &mut scratch.lora_tmp,
+            &mut scratch.prequant,
             &mut scratch.a_vec[..vec_dim],
         )? {
             for iclr in &mut scratch.a_vec[..vec_dim] {
@@ -651,30 +962,24 @@ impl Rwkv7Recipe {
         if !Self::project_two_stage_lora(
             weights,
             &scratch.shifted_g[..hidden_dim],
-            &[
-                &format!("blk.{layer}.time_mix_g1.weight"),
-                &format!("rwkv.blocks.{layer}.att.g1"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_g2.weight"),
-                &format!("rwkv.blocks.{layer}.att.g2"),
-            ],
+            &[names.g1[0].as_str(), names.g1[1].as_str()],
+            &[names.g2[0].as_str(), names.g2[1].as_str()],
             None,
             cache,
             false,
             true,
             &mut scratch.lora_tmp,
+            &mut scratch.prequant,
             &mut scratch.g_vec[..vec_dim],
         )? {
-            let g_cands = [
-                format!("blk.{layer}.time_mix_g.weight"),
-                format!("rwkv.blocks.{layer}.att.gate.weight"),
-            ];
-            if resolve_optional_tensor(weights, &[&g_cands[0], &g_cands[1]])?.is_some() {
-                project_linear_into(
+            let g_cands = [names.g_fb[0].as_str(), names.g_fb[1].as_str()];
+            if resolve_optional_tensor(weights, &g_cands)?.is_some() {
+                scratch.prequant.reset();
+                project_linear_into_with_prequant(
                     weights,
-                    &[&g_cands[0], &g_cands[1]],
+                    &g_cands,
                     &scratch.shifted_g[..hidden_dim],
+                    &mut scratch.prequant,
                     &mut scratch.g_vec[..vec_dim],
                 )?;
                 for gate in &mut scratch.g_vec[..vec_dim] {
@@ -693,7 +998,7 @@ impl Rwkv7Recipe {
     )]
     fn apply_authoritative_delta_and_out(
         cache: Option<&CachedModelState>,
-        layer: usize,
+        names: &Rwkv7LayerNames,
         n_heads: usize,
         head_size: usize,
         weights: &dyn ModelWeights,
@@ -706,9 +1011,9 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_k_k"),
-                &format!("blk.{layer}.time_mix_k_k.weight"),
-                &format!("rwkv.blocks.{layer}.att.k_k"),
+                names.k_k[0].as_str(),
+                names.k_k[1].as_str(),
+                names.k_k[2].as_str(),
             ],
             vec_dim,
         )?;
@@ -716,9 +1021,9 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_k_a"),
-                &format!("blk.{layer}.time_mix_k_a.weight"),
-                &format!("rwkv.blocks.{layer}.att.k_a"),
+                names.k_a[0].as_str(),
+                names.k_a[1].as_str(),
+                names.k_a[2].as_str(),
             ],
             vec_dim,
         )?;
@@ -791,19 +1096,13 @@ impl Rwkv7Recipe {
         if let Some(gn_w) = cached_optional_f32_with(
             cache,
             weights,
-            &[
-                &format!("blk.{layer}.time_mix_ln.weight"),
-                &format!("rwkv.blocks.{layer}.att.ln_x.weight"),
-            ],
+            &[names.ln_x_w[0].as_str(), names.ln_x_w[1].as_str()],
             vec_dim,
         )? {
             let gn_b = cached_optional_f32_with(
                 cache,
                 weights,
-                &[
-                    &format!("blk.{layer}.time_mix_ln.bias"),
-                    &format!("rwkv.blocks.{layer}.att.ln_x.bias"),
-                ],
+                &[names.ln_x_b[0].as_str(), names.ln_x_b[1].as_str()],
                 vec_dim,
             )?;
             for head_idx in 0..n_heads {
@@ -824,9 +1123,9 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_r_k"),
-                &format!("blk.{layer}.time_mix_r_k.weight"),
-                &format!("rwkv.blocks.{layer}.att.r_k"),
+                names.r_k[0].as_str(),
+                names.r_k[1].as_str(),
+                names.r_k[2].as_str(),
             ],
             vec_dim,
         )? {
@@ -859,15 +1158,10 @@ impl Rwkv7Recipe {
         Self::project_vec_with_optional_bias(
             cache,
             weights,
-            &[
-                &format!("blk.{layer}.time_mix_output.weight"),
-                &format!("rwkv.blocks.{layer}.att.output.weight"),
-            ],
-            &[
-                &format!("blk.{layer}.time_mix_output.bias"),
-                &format!("rwkv.blocks.{layer}.att.output.bias"),
-            ],
+            &[names.out_w[0].as_str(), names.out_w[1].as_str()],
+            &[names.out_b[0].as_str(), names.out_b[1].as_str()],
             &scratch.wkv_out[..vec_dim],
+            &mut scratch.prequant,
             &mut scratch.tm_out[..hidden_dim],
         )?;
         for (h, &o) in scratch.hidden[..hidden_dim]
@@ -896,17 +1190,19 @@ impl Rwkv7Recipe {
     ) -> Result<(), K3Error> {
         let hidden_dim = scratch.hidden.len();
         let vec_dim = n_heads * head_size;
+        let names = cached_rwkv7_names_with(cache, layer);
         self.apply_authoritative_lerp_and_rkv(
             cache,
+            &names,
             layer,
             vec_dim,
             weights,
             prev_time_shift,
             scratch,
         )?;
-        Self::compute_authoritative_w_a_g(cache, layer, hidden_dim, vec_dim, weights, scratch)?;
+        Self::compute_authoritative_w_a_g(cache, &names, hidden_dim, vec_dim, weights, scratch)?;
         Self::apply_authoritative_delta_and_out(
-            cache, layer, n_heads, head_size, weights, wkv_state, scratch,
+            cache, &names, n_heads, head_size, weights, wkv_state, scratch,
         )
     }
 
@@ -1285,6 +1581,39 @@ impl Rwkv7Recipe {
             }))
         })?;
 
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        if seq_len >= 16
+            && cm_names.rec.is_none()
+            && let (Ok(key_view), Ok(val_view)) = (
+                resolve_required_tensor(weights, &[&cm_names.key]),
+                resolve_required_tensor(weights, &[&cm_names.value]),
+            )
+            && key_view.shape() == [hidden_dim, ffn_dim]
+            && val_view.shape() == [ffn_dim, hidden_dim]
+            && jero_kernels_rvv::try_mps_relu2_ffn_nt(
+                seq_len,
+                hidden_dim,
+                ffn_dim,
+                &scratch.shifted_batch[..seq_len * hidden_dim],
+                &key_view,
+                &val_view,
+                &mut scratch.cm_v[..seq_len * hidden_dim],
+            )
+        {
+            for (h, &v) in scratch.hidden_batch[..seq_len * hidden_dim]
+                .iter_mut()
+                .zip(scratch.cm_v[..seq_len * hidden_dim].iter())
+            {
+                *h += v;
+            }
+            return Ok(());
+        }
+
         scratch.prequant.reset();
         matmul_linear_batch_strict_with_prequant(
             weights,
@@ -1472,152 +1801,163 @@ impl Rwkv7Recipe {
             format!("blk.{layer}.ln1.bias"),
             format!("rwkv.blocks.{layer}.ln1.bias"),
         ];
+        let norm_w = cached_required_f32_with(
+            cache,
+            weights,
+            &[
+                &norm_weight_cands[0],
+                &norm_weight_cands[1],
+                &norm_weight_cands[2],
+            ],
+            hidden_dim,
+        )?;
+        let norm_b = cached_optional_f32_with(
+            cache,
+            weights,
+            &[
+                &norm_bias_cands[0],
+                &norm_bias_cands[1],
+                &norm_bias_cands[2],
+            ],
+            hidden_dim,
+        )?;
         scratch.x_norm_batch.resize(seq_len * hidden_dim, 0.0);
         for tok_idx in 0..seq_len {
             let range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
-            Self::normalize_hidden_block(
-                cache,
-                weights,
-                &[
-                    &norm_weight_cands[0],
-                    &norm_weight_cands[1],
-                    &norm_weight_cands[2],
-                ],
-                Some(&[
-                    &norm_bias_cands[0],
-                    &norm_bias_cands[1],
-                    &norm_bias_cands[2],
-                ]),
-                &scratch.hidden_batch[range.clone()],
-                &mut scratch.x_norm_batch[range],
+            layernorm_optional_bias(
+                &mut scratch.x_norm_batch[range.clone()],
+                &scratch.hidden_batch[range],
+                Some(&norm_w),
+                norm_b.as_deref(),
                 self.rms_eps,
             )?;
         }
 
-        let lerps = Self::resolve_lerp_vectors(cache, layer, hidden_dim, weights)?;
+        let names = cached_rwkv7_names_with(cache, layer);
+        let lerps = Self::resolve_lerp_vectors(cache, &names, hidden_dim, weights)?;
         let total_h = seq_len * hidden_dim;
         let total_v = seq_len * vec_dim;
-        let mut sh_r = vec![0.0_f32; total_h];
-        let mut sh_w = vec![0.0_f32; total_h];
-        let mut sh_k = vec![0.0_f32; total_h];
-        let mut sh_v = vec![0.0_f32; total_h];
-        let mut sh_a = vec![0.0_f32; total_h];
-        let mut sh_g = vec![0.0_f32; total_h];
+        scratch.prefill_sh_r.resize(total_h, 0.0);
+        scratch.prefill_sh_w.resize(total_h, 0.0);
+        scratch.prefill_sh_k.resize(total_h, 0.0);
+        scratch.prefill_sh_v.resize(total_h, 0.0);
+        scratch.prefill_sh_a.resize(total_h, 0.0);
+        scratch.prefill_sh_g.resize(total_h, 0.0);
         for tok_idx in 0..seq_len {
-            let range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
+            let start = tok_idx * hidden_dim;
             let prev = if tok_idx == 0 {
                 &*prev_time_shift
             } else {
-                &scratch.x_norm_batch[(tok_idx - 1) * hidden_dim..tok_idx * hidden_dim]
+                &scratch.x_norm_batch[(tok_idx - 1) * hidden_dim..start]
             };
-            let cur = &scratch.x_norm_batch[range.clone()];
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.receptance, &mut sh_r[range.clone()])?;
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.decay, &mut sh_w[range.clone()])?;
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.key, &mut sh_k[range.clone()])?;
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.value, &mut sh_v[range.clone()])?;
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.iclr, &mut sh_a[range.clone()])?;
-            rwkv_token_shift_lerp_f32(prev, cur, &lerps.gate, &mut sh_g[range])?;
+            let cur = &scratch.x_norm_batch[start..start + hidden_dim];
+            for i in 0..hidden_dim {
+                let p = prev[i];
+                let c = cur[i];
+                let d = p - c;
+                let dst = start + i;
+                scratch.prefill_sh_r[dst] = c + d * lerps.receptance[i];
+                scratch.prefill_sh_w[dst] = c + d * lerps.decay[i];
+                scratch.prefill_sh_k[dst] = c + d * lerps.key[i];
+                scratch.prefill_sh_v[dst] = c + d * lerps.value[i];
+                scratch.prefill_sh_a[dst] = c + d * lerps.iclr[i];
+                scratch.prefill_sh_g[dst] = c + d * lerps.gate[i];
+            }
         }
         prev_time_shift.copy_from_slice(&scratch.x_norm_batch[(seq_len - 1) * hidden_dim..total_h]);
 
-        let mut r_batch = vec![0.0_f32; total_v];
-        let mut k_batch = vec![0.0_f32; total_v];
-        let mut v_batch = vec![0.0_f32; total_v];
-        let r_w = [
-            format!("blk.{layer}.time_mix_receptance.weight"),
-            format!("blk.{layer}.time_mix_r.weight"),
-            format!("rwkv.blocks.{layer}.att.receptance.weight"),
-        ];
-        let r_b = [
-            format!("blk.{layer}.time_mix_receptance.bias"),
-            format!("blk.{layer}.time_mix_r.bias"),
-            format!("rwkv.blocks.{layer}.att.receptance.bias"),
-        ];
-        let k_w = [
-            format!("blk.{layer}.time_mix_key.weight"),
-            format!("blk.{layer}.time_mix_k.weight"),
-            format!("rwkv.blocks.{layer}.att.key.weight"),
-        ];
-        let k_b = [
-            format!("blk.{layer}.time_mix_key.bias"),
-            format!("blk.{layer}.time_mix_k.bias"),
-            format!("rwkv.blocks.{layer}.att.key.bias"),
-        ];
-        let v_w = [
-            format!("blk.{layer}.time_mix_value.weight"),
-            format!("blk.{layer}.time_mix_v.weight"),
-            format!("rwkv.blocks.{layer}.att.value.weight"),
-        ];
-        let v_b = [
-            format!("blk.{layer}.time_mix_value.bias"),
-            format!("blk.{layer}.time_mix_v.bias"),
-            format!("rwkv.blocks.{layer}.att.value.bias"),
-        ];
+        scratch.prefill_r_batch.resize(total_v, 0.0);
+        scratch.prefill_k_batch.resize(total_v, 0.0);
+        scratch.prefill_v_batch.resize(total_v, 0.0);
         scratch.prequant.reset();
         matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&r_w[0], &r_w[1], &r_w[2]],
-            &sh_r,
+            &[
+                names.r_w[0].as_str(),
+                names.r_w[1].as_str(),
+                names.r_w[2].as_str(),
+            ],
+            &scratch.prefill_sh_r[..total_h],
             seq_len,
             hidden_dim,
             vec_dim,
             &mut scratch.prequant,
-            &mut r_batch,
+            &mut scratch.prefill_r_batch[..total_v],
         )?;
         add_optional_bias_batch(
             cache,
-            &mut r_batch,
+            &mut scratch.prefill_r_batch[..total_v],
             seq_len,
             vec_dim,
             weights,
-            &[&r_b[0], &r_b[1], &r_b[2]],
+            &[
+                names.r_b[0].as_str(),
+                names.r_b[1].as_str(),
+                names.r_b[2].as_str(),
+            ],
         )?;
         scratch.prequant.reset();
         matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&k_w[0], &k_w[1], &k_w[2]],
-            &sh_k,
+            &[
+                names.k_w[0].as_str(),
+                names.k_w[1].as_str(),
+                names.k_w[2].as_str(),
+            ],
+            &scratch.prefill_sh_k[..total_h],
             seq_len,
             hidden_dim,
             vec_dim,
             &mut scratch.prequant,
-            &mut k_batch,
+            &mut scratch.prefill_k_batch[..total_v],
         )?;
         add_optional_bias_batch(
             cache,
-            &mut k_batch,
+            &mut scratch.prefill_k_batch[..total_v],
             seq_len,
             vec_dim,
             weights,
-            &[&k_b[0], &k_b[1], &k_b[2]],
+            &[
+                names.k_b[0].as_str(),
+                names.k_b[1].as_str(),
+                names.k_b[2].as_str(),
+            ],
         )?;
         scratch.prequant.reset();
         matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&v_w[0], &v_w[1], &v_w[2]],
-            &sh_v,
+            &[
+                names.v_w[0].as_str(),
+                names.v_w[1].as_str(),
+                names.v_w[2].as_str(),
+            ],
+            &scratch.prefill_sh_v[..total_h],
             seq_len,
             hidden_dim,
             vec_dim,
             &mut scratch.prequant,
-            &mut v_batch,
+            &mut scratch.prefill_v_batch[..total_v],
         )?;
         add_optional_bias_batch(
             cache,
-            &mut v_batch,
+            &mut scratch.prefill_v_batch[..total_v],
             seq_len,
             vec_dim,
             weights,
-            &[&v_b[0], &v_b[1], &v_b[2]],
+            &[
+                names.v_b[0].as_str(),
+                names.v_b[1].as_str(),
+                names.v_b[2].as_str(),
+            ],
         )?;
 
         let k_k = cached_optional_f32_with(
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_k_k"),
-                &format!("blk.{layer}.time_mix_k_k.weight"),
-                &format!("rwkv.blocks.{layer}.att.k_k"),
+                names.k_k[0].as_str(),
+                names.k_k[1].as_str(),
+                names.k_k[2].as_str(),
             ],
             vec_dim,
         )?;
@@ -1625,29 +1965,23 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_k_a"),
-                &format!("blk.{layer}.time_mix_k_a.weight"),
-                &format!("rwkv.blocks.{layer}.att.k_a"),
+                names.k_a[0].as_str(),
+                names.k_a[1].as_str(),
+                names.k_a[2].as_str(),
             ],
             vec_dim,
         )?;
         let gn_w = cached_optional_f32_with(
             cache,
             weights,
-            &[
-                &format!("blk.{layer}.time_mix_ln.weight"),
-                &format!("rwkv.blocks.{layer}.att.ln_x.weight"),
-            ],
+            &[names.ln_x_w[0].as_str(), names.ln_x_w[1].as_str()],
             vec_dim,
         )?;
         let gn_b = if gn_w.is_some() {
             cached_optional_f32_with(
                 cache,
                 weights,
-                &[
-                    &format!("blk.{layer}.time_mix_ln.bias"),
-                    &format!("rwkv.blocks.{layer}.att.ln_x.bias"),
-                ],
+                &[names.ln_x_b[0].as_str(), names.ln_x_b[1].as_str()],
                 vec_dim,
             )?
         } else {
@@ -1657,202 +1991,346 @@ impl Rwkv7Recipe {
             cache,
             weights,
             &[
-                &format!("blk.{layer}.time_mix_r_k"),
-                &format!("blk.{layer}.time_mix_r_k.weight"),
-                &format!("rwkv.blocks.{layer}.att.r_k"),
+                names.r_k[0].as_str(),
+                names.r_k[1].as_str(),
+                names.r_k[2].as_str(),
             ],
             vec_dim,
         )?;
 
-        let mut wkv_out_batch = vec![0.0_f32; total_v];
-        for tok_idx in 0..seq_len {
-            let h_range = tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim;
-            let v_range = tok_idx * vec_dim..(tok_idx + 1) * vec_dim;
-            scratch.r_vec[..vec_dim].copy_from_slice(&r_batch[v_range.clone()]);
-            scratch.k_vec[..vec_dim].copy_from_slice(&k_batch[v_range.clone()]);
-            scratch.v_vec[..vec_dim].copy_from_slice(&v_batch[v_range.clone()]);
-            scratch.shifted_w[..hidden_dim].copy_from_slice(&sh_w[h_range.clone()]);
-            scratch.shifted_v[..hidden_dim].copy_from_slice(&sh_v[h_range.clone()]);
-            scratch.shifted_a[..hidden_dim].copy_from_slice(&sh_a[h_range.clone()]);
-            scratch.shifted_g[..hidden_dim].copy_from_slice(&sh_g[h_range]);
-
-            if layer == 0 {
-                scratch.v_first[..vec_dim].copy_from_slice(&scratch.v_vec[..vec_dim]);
-                v_first_batch[v_range.clone()].copy_from_slice(&scratch.v_first[..vec_dim]);
-            } else {
-                scratch.v_first[..vec_dim].copy_from_slice(&v_first_batch[v_range.clone()]);
-                scratch.lora_out.resize(vec_dim, 0.0);
-                if Self::project_two_stage_lora(
-                    weights,
-                    &scratch.shifted_v[..hidden_dim],
-                    &[
-                        &format!("blk.{layer}.time_mix_v1.weight"),
-                        &format!("rwkv.blocks.{layer}.att.v1"),
-                    ],
-                    &[
-                        &format!("blk.{layer}.time_mix_v2.weight"),
-                        &format!("rwkv.blocks.{layer}.att.v2"),
-                    ],
-                    Some(&[
-                        &format!("blk.{layer}.time_mix_v0"),
-                        &format!("blk.{layer}.time_mix_v0.weight"),
-                        &format!("rwkv.blocks.{layer}.att.v0"),
-                    ]),
-                    cache,
-                    false,
-                    false,
-                    &mut scratch.lora_tmp,
-                    &mut scratch.lora_out[..vec_dim],
-                )? {
-                    for ((val, &v_first_elem), &nu) in scratch.v_vec[..vec_dim]
-                        .iter_mut()
-                        .zip(scratch.v_first[..vec_dim].iter())
-                        .zip(scratch.lora_out[..vec_dim].iter())
-                    {
-                        *val += (v_first_elem - *val) * sigmoid_f32(nu);
-                    }
-                }
-            }
-
-            Self::compute_authoritative_w_a_g(cache, layer, hidden_dim, vec_dim, weights, scratch)?;
-
-            if let Some(kk_slice) = k_k.as_deref() {
-                for head_idx in 0..n_heads {
-                    let range = head_idx * head_size..(head_idx + 1) * head_size;
-                    let mut sq_sum = 0.0_f32;
-                    for (&k_val, &kk_val) in scratch.k_vec[range.clone()]
-                        .iter()
-                        .zip(kk_slice[range.clone()].iter())
-                    {
-                        let prod = k_val * kk_val;
-                        sq_sum += prod * prod;
-                    }
-                    let inv_norm = 1.0_f32 / (sq_sum.sqrt().max(1e-12_f32));
-                    for ((dst_neg, dst_pos), ((&k_val, &kk_val), &a_val)) in scratch.k_neg_kk
-                        [range.clone()]
+        // Batch v1/v2, w1/w2, a1/a2, and g1/g2 LoRAs across the entire prompt sequence.
+        if layer == 0 {
+            v_first_batch[..total_v].copy_from_slice(&scratch.prefill_v_batch[..total_v]);
+        } else {
+            scratch.prefill_nu_batch.resize(total_v, 0.0);
+            if Self::project_two_stage_lora_batch(
+                weights,
+                &scratch.prefill_sh_v[..total_h],
+                seq_len,
+                hidden_dim,
+                vec_dim,
+                &[names.v1[0].as_str(), names.v1[1].as_str()],
+                &[names.v2[0].as_str(), names.v2[1].as_str()],
+                Some(&[
+                    names.v0[0].as_str(),
+                    names.v0[1].as_str(),
+                    names.v0[2].as_str(),
+                ]),
+                cache,
+                false,
+                false,
+                &mut scratch.prefill_lora_mid,
+                &mut scratch.prequant,
+                &mut scratch.prefill_nu_batch[..total_v],
+            )? {
+                for ((val, &vf), &nu) in scratch.prefill_v_batch[..total_v]
                     .iter_mut()
-                    .zip(scratch.k_kk_a[range.clone()].iter_mut())
-                    .zip(
-                        scratch.k_vec[range.clone()]
-                            .iter()
-                            .zip(kk_slice[range.clone()].iter())
-                            .zip(scratch.a_vec[range.clone()].iter()),
-                    ) {
-                        let kk = k_val * kk_val * inv_norm;
-                        *dst_neg = -kk;
-                        *dst_pos = kk * a_val;
-                    }
-                }
-            } else {
-                for ((dst_neg, dst_pos), (&k_val, &a_val)) in scratch.k_neg_kk[..vec_dim]
-                    .iter_mut()
-                    .zip(scratch.k_kk_a[..vec_dim].iter_mut())
-                    .zip(
-                        scratch.k_vec[..vec_dim]
-                            .iter()
-                            .zip(scratch.a_vec[..vec_dim].iter()),
-                    )
+                    .zip(v_first_batch[..total_v].iter())
+                    .zip(scratch.prefill_nu_batch[..total_v].iter())
                 {
-                    *dst_neg = -k_val;
-                    *dst_pos = k_val * a_val;
+                    *val += (vf - *val) * sigmoid_f32(nu);
                 }
             }
-            if let Some(ka_slice) = k_a.as_deref() {
-                for ((k_val, &a_val), &ka_val) in scratch.k_vec[..vec_dim]
-                    .iter_mut()
-                    .zip(scratch.a_vec[..vec_dim].iter())
-                    .zip(ka_slice.iter())
-                {
-                    *k_val *= 1.0_f32 + (a_val - 1.0_f32) * ka_val;
-                }
-            }
-
-            rwkv7_wkv_delta_rule_step_f32(
-                wkv_state,
-                &mut scratch.wkv_out[..vec_dim],
-                &scratch.r_vec[..vec_dim],
-                &scratch.w_decay[..vec_dim],
-                &scratch.k_vec[..vec_dim],
-                &scratch.v_vec[..vec_dim],
-                &scratch.k_neg_kk[..vec_dim],
-                &scratch.k_kk_a[..vec_dim],
-                n_heads,
-                head_size,
-            )?;
-
-            if let Some(gw) = gn_w.as_deref() {
-                for head_idx in 0..n_heads {
-                    let range = head_idx * head_size..(head_idx + 1) * head_size;
-                    let bias_slice = gn_b.as_deref().map(|b| &b[range.clone()]);
-                    layernorm_optional_bias(
-                        &mut scratch.ln_tmp[range.clone()],
-                        &scratch.wkv_out[range.clone()],
-                        Some(&gw[range.clone()]),
-                        bias_slice,
-                        RWKV7_GROUP_NORM_EPS,
-                    )?;
-                    scratch.wkv_out[range.clone()].copy_from_slice(&scratch.ln_tmp[range]);
-                }
-            }
-            if let Some(rk_slice) = r_k.as_deref() {
-                for head_idx in 0..n_heads {
-                    let range = head_idx * head_size..(head_idx + 1) * head_size;
-                    let mut bonus = 0.0_f32;
-                    for ((&r_val, &k_val), &rk_val) in scratch.r_vec[range.clone()]
-                        .iter()
-                        .zip(scratch.k_vec[range.clone()].iter())
-                        .zip(rk_slice[range.clone()].iter())
-                    {
-                        bonus += r_val * k_val * rk_val;
-                    }
-                    for (dst, &v_val) in scratch.wkv_out[range.clone()]
-                        .iter_mut()
-                        .zip(scratch.v_vec[range].iter())
-                    {
-                        *dst += bonus * v_val;
-                    }
-                }
-            }
-            for (dst, &gate) in scratch.wkv_out[..vec_dim]
-                .iter_mut()
-                .zip(scratch.g_vec[..vec_dim].iter())
-            {
-                *dst *= gate;
-            }
-            wkv_out_batch[v_range].copy_from_slice(&scratch.wkv_out[..vec_dim]);
         }
 
-        let mut tm_out_batch = vec![0.0_f32; total_h];
-        let out_w = [
-            format!("blk.{layer}.time_mix_output.weight"),
-            format!("rwkv.blocks.{layer}.att.output.weight"),
-        ];
-        let out_b = [
-            format!("blk.{layer}.time_mix_output.bias"),
-            format!("rwkv.blocks.{layer}.att.output.bias"),
-        ];
+        scratch.prefill_w_decay_batch.resize(total_v, 0.0);
+        if Self::project_two_stage_lora_batch(
+            weights,
+            &scratch.prefill_sh_w[..total_h],
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &[names.w1[0].as_str(), names.w1[1].as_str()],
+            &[names.w2[0].as_str(), names.w2[1].as_str()],
+            Some(&[
+                names.w0[0].as_str(),
+                names.w0[1].as_str(),
+                names.w0[2].as_str(),
+            ]),
+            cache,
+            true,
+            false,
+            &mut scratch.prefill_lora_mid,
+            &mut scratch.prequant,
+            &mut scratch.prefill_w_decay_batch[..total_v],
+        )? {
+            for decay in &mut scratch.prefill_w_decay_batch[..total_v] {
+                *decay = (RWKV7_DECAY_SCALE * sigmoid_f32(*decay))
+                    .exp()
+                    .clamp(0.0, 0.9999);
+            }
+        } else {
+            scratch.prequant.reset();
+            matmul_linear_batch_strict_with_prequant(
+                weights,
+                &[names.w_fb[0].as_str(), names.w_fb[1].as_str()],
+                &scratch.prefill_sh_w[..total_h],
+                seq_len,
+                hidden_dim,
+                vec_dim,
+                &mut scratch.prequant,
+                &mut scratch.prefill_w_decay_batch[..total_v],
+            )?;
+            for decay in &mut scratch.prefill_w_decay_batch[..total_v] {
+                *decay = (-softplus_f32(decay.clamp(-8.0, 8.0)))
+                    .exp()
+                    .clamp(0.0, 0.9999);
+            }
+        }
+
+        scratch.prefill_a_batch.resize(total_v, 1.0);
+        if Self::project_two_stage_lora_batch(
+            weights,
+            &scratch.prefill_sh_a[..total_h],
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &[names.a1[0].as_str(), names.a1[1].as_str()],
+            &[names.a2[0].as_str(), names.a2[1].as_str()],
+            Some(&[
+                names.a0[0].as_str(),
+                names.a0[1].as_str(),
+                names.a0[2].as_str(),
+            ]),
+            cache,
+            false,
+            false,
+            &mut scratch.prefill_lora_mid,
+            &mut scratch.prequant,
+            &mut scratch.prefill_a_batch[..total_v],
+        )? {
+            for iclr in &mut scratch.prefill_a_batch[..total_v] {
+                *iclr = sigmoid_f32(*iclr);
+            }
+        } else {
+            scratch.prefill_a_batch[..total_v].fill(1.0);
+        }
+
+        scratch.prefill_g_batch.resize(total_v, 1.0);
+        if !Self::project_two_stage_lora_batch(
+            weights,
+            &scratch.prefill_sh_g[..total_h],
+            seq_len,
+            hidden_dim,
+            vec_dim,
+            &[names.g1[0].as_str(), names.g1[1].as_str()],
+            &[names.g2[0].as_str(), names.g2[1].as_str()],
+            None,
+            cache,
+            false,
+            true,
+            &mut scratch.prefill_lora_mid,
+            &mut scratch.prequant,
+            &mut scratch.prefill_g_batch[..total_v],
+        )? {
+            if resolve_optional_tensor(weights, &[names.g_fb[0].as_str(), names.g_fb[1].as_str()])?
+                .is_some()
+            {
+                scratch.prequant.reset();
+                matmul_linear_batch_strict_with_prequant(
+                    weights,
+                    &[names.g_fb[0].as_str(), names.g_fb[1].as_str()],
+                    &scratch.prefill_sh_g[..total_h],
+                    seq_len,
+                    hidden_dim,
+                    vec_dim,
+                    &mut scratch.prequant,
+                    &mut scratch.prefill_g_batch[..total_v],
+                )?;
+                for gate in &mut scratch.prefill_g_batch[..total_v] {
+                    *gate = sigmoid_f32(*gate);
+                }
+            } else {
+                scratch.prefill_g_batch[..total_v].fill(1.0);
+            }
+        }
+
+        scratch.prefill_wkv_out_batch.resize(total_v, 0.0);
+        let r_batch = &scratch.prefill_r_batch[..total_v];
+        let w_decay_batch = &scratch.prefill_w_decay_batch[..total_v];
+        let k_batch = &scratch.prefill_k_batch[..total_v];
+        let v_batch = &scratch.prefill_v_batch[..total_v];
+        let a_batch = &scratch.prefill_a_batch[..total_v];
+        let g_batch = &scratch.prefill_g_batch[..total_v];
+        let state_elems_per_head = head_size * head_size;
+        let run_head = |h: usize, state_h: &mut [f32], out_ptr: usize| -> Result<(), K3Error> {
+            type WkvHeapBufs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+            type WkvSlices<'a> = (
+                &'a mut [f32],
+                &'a mut [f32],
+                &'a mut [f32],
+                &'a mut [f32],
+                &'a mut [f32],
+            );
+            let h_off = h * head_size;
+            let kk_h = k_k.as_deref().map(|s| &s[h_off..h_off + head_size]);
+            let k_a_h = k_a.as_deref().map(|s| &s[h_off..h_off + head_size]);
+            let gw_h = gn_w.as_deref().map(|s| &s[h_off..h_off + head_size]);
+            let gn_b_h = gn_b.as_deref().map(|s| &s[h_off..h_off + head_size]);
+            let rk_h = r_k.as_deref().map(|s| &s[h_off..h_off + head_size]);
+            let mut k_cur_stack = [0.0_f32; 128];
+            let mut k_neg_stack = [0.0_f32; 128];
+            let mut k_kka_stack = [0.0_f32; 128];
+            let mut out_stack = [0.0_f32; 128];
+            let mut ln_stack = [0.0_f32; 128];
+            let mut heap_vecs: Option<WkvHeapBufs> = if head_size > 128 {
+                Some((
+                    vec![0.0_f32; head_size],
+                    vec![0.0_f32; head_size],
+                    vec![0.0_f32; head_size],
+                    vec![0.0_f32; head_size],
+                    vec![0.0_f32; head_size],
+                ))
+            } else {
+                None
+            };
+            let (k_cur, k_neg_kk, k_kk_a, out_h, ln_tmp): WkvSlices<'_> =
+                if let Some((a, b, c, d, e)) = heap_vecs.as_mut() {
+                    (a, b, c, d, e)
+                } else {
+                    (
+                        &mut k_cur_stack[..head_size],
+                        &mut k_neg_stack[..head_size],
+                        &mut k_kka_stack[..head_size],
+                        &mut out_stack[..head_size],
+                        &mut ln_stack[..head_size],
+                    )
+                };
+            for tok_idx in 0..seq_len {
+                let base = tok_idx * vec_dim + h_off;
+                let r_head = &r_batch[base..base + head_size];
+                let w_h = &w_decay_batch[base..base + head_size];
+                let v_h = &v_batch[base..base + head_size];
+                let a_h = &a_batch[base..base + head_size];
+                let g_head = &g_batch[base..base + head_size];
+                k_cur.copy_from_slice(&k_batch[base..base + head_size]);
+                if let Some(kk_slice) = kk_h {
+                    let mut sq_sum = 0.0_f32;
+                    for (&kv, &kkv) in k_cur.iter().zip(kk_slice.iter()) {
+                        let p = kv * kkv;
+                        sq_sum += p * p;
+                    }
+                    let inv_norm = 1.0_f32 / (sq_sum.sqrt().max(1e-12_f32));
+                    for i in 0..head_size {
+                        let kk = k_cur[i] * kk_slice[i] * inv_norm;
+                        k_neg_kk[i] = -kk;
+                        k_kk_a[i] = kk * a_h[i];
+                    }
+                } else {
+                    for i in 0..head_size {
+                        k_neg_kk[i] = -k_cur[i];
+                        k_kk_a[i] = k_cur[i] * a_h[i];
+                    }
+                }
+                if let Some(ka_slice) = k_a_h {
+                    for i in 0..head_size {
+                        k_cur[i] *= 1.0_f32 + (a_h[i] - 1.0_f32) * ka_slice[i];
+                    }
+                }
+                rwkv7_wkv_delta_rule_step_f32(
+                    state_h, out_h, r_head, w_h, k_cur, v_h, k_neg_kk, k_kk_a, 1, head_size,
+                )?;
+                if let Some(gw) = gw_h {
+                    layernorm_optional_bias(ln_tmp, out_h, Some(gw), gn_b_h, RWKV7_GROUP_NORM_EPS)?;
+                    out_h.copy_from_slice(ln_tmp);
+                }
+                if let Some(rk_slice) = rk_h {
+                    let mut bonus = 0.0_f32;
+                    for ((&rv, &kv), &rkv) in r_head.iter().zip(k_cur.iter()).zip(rk_slice.iter()) {
+                        bonus += rv * kv * rkv;
+                    }
+                    for (dst, &vv) in out_h.iter_mut().zip(v_h.iter()) {
+                        *dst += bonus * vv;
+                    }
+                }
+                for (dst, &gv) in out_h.iter_mut().zip(g_head.iter()) {
+                    *dst *= gv;
+                }
+                // SAFETY: Each head `h` owns disjoint columns `[base..base + head_size]` for every `tok_idx`.
+                unsafe {
+                    let dst = (out_ptr as *mut f32).add(base);
+                    core::ptr::copy_nonoverlapping(out_h.as_ptr(), dst, head_size);
+                }
+            }
+            Ok(())
+        };
+        let out_addr = scratch.prefill_wkv_out_batch.as_mut_ptr() as usize;
+        #[cfg(not(miri))]
+        if n_heads >= 4 && seq_len >= 8 && rayon::current_num_threads() > 1 {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            let state_addr = wkv_state.as_mut_ptr() as usize;
+            let has_err = AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<K3Error>> = std::sync::Mutex::new(None);
+            let dispatched = jero_kernels_rvv::try_parallel_for_m5(n_heads, |h| {
+                if has_err.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: Each head `h` owns disjoint `state_elems_per_head` slice in `wkv_state`.
+                let state_h = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (state_addr as *mut f32).add(h * state_elems_per_head),
+                        state_elems_per_head,
+                    )
+                };
+                if let Err(err) = run_head(h, state_h, out_addr) {
+                    has_err.store(true, Ordering::Release);
+                    let mut g = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.is_none() {
+                        *g = Some(err);
+                    }
+                }
+            });
+            if dispatched {
+                if has_err.load(Ordering::Acquire)
+                    && let Some(err) = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                {
+                    return Err(err);
+                }
+            } else {
+                use rayon::prelude::*;
+                wkv_state
+                    .par_chunks_exact_mut(state_elems_per_head)
+                    .enumerate()
+                    .try_for_each(|(h, state_h)| run_head(h, state_h, out_addr))?;
+            }
+        } else {
+            for (h, state_h) in wkv_state.chunks_exact_mut(state_elems_per_head).enumerate() {
+                run_head(h, state_h, out_addr)?;
+            }
+        }
+        #[cfg(miri)]
+        for (h, state_h) in wkv_state.chunks_exact_mut(state_elems_per_head).enumerate() {
+            run_head(h, state_h, out_addr)?;
+        }
+
+        scratch.prefill_tm_out_batch.resize(total_h, 0.0);
         scratch.prequant.reset();
         matmul_linear_batch_strict_with_prequant(
             weights,
-            &[&out_w[0], &out_w[1]],
-            &wkv_out_batch,
+            &[names.out_w[0].as_str(), names.out_w[1].as_str()],
+            &scratch.prefill_wkv_out_batch[..total_v],
             seq_len,
             vec_dim,
             hidden_dim,
             &mut scratch.prequant,
-            &mut tm_out_batch,
+            &mut scratch.prefill_tm_out_batch[..total_h],
         )?;
         add_optional_bias_batch(
             cache,
-            &mut tm_out_batch,
+            &mut scratch.prefill_tm_out_batch[..total_h],
             seq_len,
             hidden_dim,
             weights,
-            &[&out_b[0], &out_b[1]],
+            &[names.out_b[0].as_str(), names.out_b[1].as_str()],
         )?;
         for (h, &o) in scratch.hidden_batch[..total_h]
             .iter_mut()
-            .zip(tm_out_batch.iter())
+            .zip(scratch.prefill_tm_out_batch[..total_h].iter())
         {
             *h += o;
         }

@@ -216,6 +216,216 @@ pub(crate) struct RwkvCmLayerNames {
 }
 
 #[derive(Debug)]
+pub(crate) struct Rwkv7LayerNames {
+    pub(crate) attn_norm_w: [String; 3],
+    pub(crate) attn_norm_b: [String; 3],
+    pub(crate) lerp_fused: [String; 2],
+    pub(crate) r_w: [String; 3],
+    pub(crate) r_b: [String; 3],
+    pub(crate) k_w: [String; 3],
+    pub(crate) k_b: [String; 3],
+    pub(crate) v_w: [String; 3],
+    pub(crate) v_b: [String; 3],
+    pub(crate) v1: [String; 2],
+    pub(crate) v2: [String; 2],
+    pub(crate) v0: [String; 3],
+    pub(crate) w1: [String; 2],
+    pub(crate) w2: [String; 2],
+    pub(crate) w0: [String; 3],
+    pub(crate) w_fb: [String; 2],
+    pub(crate) a1: [String; 2],
+    pub(crate) a2: [String; 2],
+    pub(crate) a0: [String; 3],
+    pub(crate) g1: [String; 2],
+    pub(crate) g2: [String; 2],
+    pub(crate) g_fb: [String; 2],
+    pub(crate) k_k: [String; 3],
+    pub(crate) k_a: [String; 3],
+    pub(crate) ln_x_w: [String; 2],
+    pub(crate) ln_x_b: [String; 2],
+    pub(crate) r_k: [String; 3],
+    pub(crate) out_w: [String; 2],
+    pub(crate) out_b: [String; 2],
+    pub(crate) x_r: [String; 3],
+    pub(crate) x_w: [String; 3],
+    pub(crate) x_k: [String; 3],
+    pub(crate) x_v: [String; 3],
+    pub(crate) x_a: [String; 3],
+    pub(crate) x_g: [String; 3],
+}
+
+impl Rwkv7LayerNames {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs all candidate GGUF/HF tensor keys for an RWKV-7 layer"
+    )]
+    fn for_layer(layer: usize) -> Self {
+        Self {
+            attn_norm_w: [
+                format!("blk.{layer}.attn_norm.weight"),
+                format!("blk.{layer}.ln1.weight"),
+                format!("rwkv.blocks.{layer}.ln1.weight"),
+            ],
+            attn_norm_b: [
+                format!("blk.{layer}.attn_norm.bias"),
+                format!("blk.{layer}.ln1.bias"),
+                format!("rwkv.blocks.{layer}.ln1.bias"),
+            ],
+            lerp_fused: [
+                format!("blk.{layer}.time_mix_lerp_fused.weight"),
+                format!("rwkv.blocks.{layer}.att.lerp_fused.weight"),
+            ],
+            r_w: [
+                format!("blk.{layer}.time_mix_receptance.weight"),
+                format!("blk.{layer}.time_mix_r.weight"),
+                format!("rwkv.blocks.{layer}.att.receptance.weight"),
+            ],
+            r_b: [
+                format!("blk.{layer}.time_mix_receptance.bias"),
+                format!("blk.{layer}.time_mix_r.bias"),
+                format!("rwkv.blocks.{layer}.att.receptance.bias"),
+            ],
+            k_w: [
+                format!("blk.{layer}.time_mix_key.weight"),
+                format!("blk.{layer}.time_mix_k.weight"),
+                format!("rwkv.blocks.{layer}.att.key.weight"),
+            ],
+            k_b: [
+                format!("blk.{layer}.time_mix_key.bias"),
+                format!("blk.{layer}.time_mix_k.bias"),
+                format!("rwkv.blocks.{layer}.att.key.bias"),
+            ],
+            v_w: [
+                format!("blk.{layer}.time_mix_value.weight"),
+                format!("blk.{layer}.time_mix_v.weight"),
+                format!("rwkv.blocks.{layer}.att.value.weight"),
+            ],
+            v_b: [
+                format!("blk.{layer}.time_mix_value.bias"),
+                format!("blk.{layer}.time_mix_v.bias"),
+                format!("rwkv.blocks.{layer}.att.value.bias"),
+            ],
+            v1: [
+                format!("blk.{layer}.time_mix_v1.weight"),
+                format!("rwkv.blocks.{layer}.att.v1"),
+            ],
+            v2: [
+                format!("blk.{layer}.time_mix_v2.weight"),
+                format!("rwkv.blocks.{layer}.att.v2"),
+            ],
+            v0: [
+                format!("blk.{layer}.time_mix_v0"),
+                format!("blk.{layer}.time_mix_v0.weight"),
+                format!("rwkv.blocks.{layer}.att.v0"),
+            ],
+            w1: [
+                format!("blk.{layer}.time_mix_w1.weight"),
+                format!("rwkv.blocks.{layer}.att.w1"),
+            ],
+            w2: [
+                format!("blk.{layer}.time_mix_w2.weight"),
+                format!("rwkv.blocks.{layer}.att.w2"),
+            ],
+            w0: [
+                format!("blk.{layer}.time_mix_w0"),
+                format!("blk.{layer}.time_mix_w0.weight"),
+                format!("rwkv.blocks.{layer}.att.w0"),
+            ],
+            w_fb: [
+                format!("blk.{layer}.time_mix_w.weight"),
+                format!("rwkv.blocks.{layer}.att.w.weight"),
+            ],
+            a1: [
+                format!("blk.{layer}.time_mix_a1.weight"),
+                format!("rwkv.blocks.{layer}.att.a1"),
+            ],
+            a2: [
+                format!("blk.{layer}.time_mix_a2.weight"),
+                format!("rwkv.blocks.{layer}.att.a2"),
+            ],
+            a0: [
+                format!("blk.{layer}.time_mix_a0"),
+                format!("blk.{layer}.time_mix_a0.weight"),
+                format!("rwkv.blocks.{layer}.att.a0"),
+            ],
+            g1: [
+                format!("blk.{layer}.time_mix_g1.weight"),
+                format!("rwkv.blocks.{layer}.att.g1"),
+            ],
+            g2: [
+                format!("blk.{layer}.time_mix_g2.weight"),
+                format!("rwkv.blocks.{layer}.att.g2"),
+            ],
+            g_fb: [
+                format!("blk.{layer}.time_mix_g.weight"),
+                format!("rwkv.blocks.{layer}.att.gate.weight"),
+            ],
+            k_k: [
+                format!("blk.{layer}.time_mix_k_k"),
+                format!("blk.{layer}.time_mix_k_k.weight"),
+                format!("rwkv.blocks.{layer}.att.k_k"),
+            ],
+            k_a: [
+                format!("blk.{layer}.time_mix_k_a"),
+                format!("blk.{layer}.time_mix_k_a.weight"),
+                format!("rwkv.blocks.{layer}.att.k_a"),
+            ],
+            ln_x_w: [
+                format!("blk.{layer}.time_mix_ln.weight"),
+                format!("rwkv.blocks.{layer}.att.ln_x.weight"),
+            ],
+            ln_x_b: [
+                format!("blk.{layer}.time_mix_ln.bias"),
+                format!("rwkv.blocks.{layer}.att.ln_x.bias"),
+            ],
+            r_k: [
+                format!("blk.{layer}.time_mix_r_k"),
+                format!("blk.{layer}.time_mix_r_k.weight"),
+                format!("rwkv.blocks.{layer}.att.r_k"),
+            ],
+            out_w: [
+                format!("blk.{layer}.time_mix_output.weight"),
+                format!("rwkv.blocks.{layer}.att.output.weight"),
+            ],
+            out_b: [
+                format!("blk.{layer}.time_mix_output.bias"),
+                format!("rwkv.blocks.{layer}.att.output.bias"),
+            ],
+            x_r: [
+                format!("blk.{layer}.time_mix_x_r"),
+                format!("rwkv.blocks.{layer}.att.x_r"),
+                format!("blk.{layer}.time_mix_lerp_r.weight"),
+            ],
+            x_w: [
+                format!("blk.{layer}.time_mix_x_w"),
+                format!("rwkv.blocks.{layer}.att.x_w"),
+                format!("blk.{layer}.time_mix_lerp_w.weight"),
+            ],
+            x_k: [
+                format!("blk.{layer}.time_mix_x_k"),
+                format!("rwkv.blocks.{layer}.att.x_k"),
+                format!("blk.{layer}.time_mix_lerp_k.weight"),
+            ],
+            x_v: [
+                format!("blk.{layer}.time_mix_x_v"),
+                format!("rwkv.blocks.{layer}.att.x_v"),
+                format!("blk.{layer}.time_mix_lerp_v.weight"),
+            ],
+            x_a: [
+                format!("blk.{layer}.time_mix_x_a"),
+                format!("rwkv.blocks.{layer}.att.x_a"),
+                format!("blk.{layer}.time_mix_lerp_a.weight"),
+            ],
+            x_g: [
+                format!("blk.{layer}.time_mix_x_g"),
+                format!("rwkv.blocks.{layer}.att.x_g"),
+                format!("blk.{layer}.time_mix_lerp_g.weight"),
+            ],
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct DenseAttnLayerNames {
     pub(crate) norm_w: Arc<[f32]>,
     pub(crate) q: String,
@@ -245,6 +455,7 @@ pub(crate) struct CachedModelState {
     mamba2_layers: RwLock<HashMap<Mamba2CacheKey, Arc<Mamba2LayerParams>>>,
     mamba2_max_conv_channels: RwLock<Option<usize>>,
     rwkv_cm_names: RwLock<HashMap<usize, Arc<RwkvCmLayerNames>>>,
+    rwkv7_names: RwLock<HashMap<usize, Arc<Rwkv7LayerNames>>>,
     ssm_heads_hint: RwLock<Option<usize>>,
     is_mamba1: RwLock<Option<bool>>,
     is_rwkv7_authoritative: RwLock<Option<bool>>,
@@ -607,6 +818,25 @@ pub(crate) fn cached_rwkv_cm_names_with(
         guard.insert(layer, Arc::clone(&names));
     }
     Ok(names)
+}
+
+pub(crate) fn cached_rwkv7_names_with(
+    cache: Option<&CachedModelState>,
+    layer: usize,
+) -> Arc<Rwkv7LayerNames> {
+    if let Some(state) = cache
+        && let Ok(guard) = state.rwkv7_names.read()
+        && let Some(names) = guard.get(&layer)
+    {
+        return Arc::clone(names);
+    }
+    let names = Arc::new(Rwkv7LayerNames::for_layer(layer));
+    if let Some(state) = cache
+        && let Ok(mut guard) = state.rwkv7_names.write()
+    {
+        guard.insert(layer, Arc::clone(&names));
+    }
+    names
 }
 
 pub(crate) fn cached_dense_attn_layer_with(

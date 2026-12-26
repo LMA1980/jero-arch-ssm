@@ -121,6 +121,35 @@ fn validate_f32_matvec_shape(
     Ok(())
 }
 
+#[cfg(not(miri))]
+fn validated_f32_cache()
+-> &'static std::sync::RwLock<std::collections::HashSet<(usize, usize, u64)>> {
+    use std::collections::HashSet;
+    use std::sync::{OnceLock, RwLock};
+    static VALIDATED_F32: OnceLock<RwLock<HashSet<(usize, usize, u64)>>> = OnceLock::new();
+    VALIDATED_F32.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+#[cfg(not(miri))]
+fn f32_raw_cache_key(raw: &[u8]) -> (usize, usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    let step = (raw.len() / 256).max(1);
+    for idx in (0..raw.len()).step_by(step) {
+        hash ^= u64::from(raw[idx]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail_start = raw.len().saturating_sub(64);
+    for &b in &raw[tail_start..] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (raw.as_ptr() as usize, raw.len(), hash)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "matvec_f32 handles validated F32 rows with SIMD and scalar fallbacks"
+)]
 fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Result<(), K3Error> {
     const CHUNK: usize = 256;
     let rows = out.len();
@@ -142,6 +171,89 @@ fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Resul
     }
 
     let kernel = BaselineKernel::new();
+    #[cfg(all(target_endian = "little", not(miri)))]
+    if raw.as_ptr() as usize % align_of::<f32>() == 0 {
+        // SAFETY: Little-endian layout, alignment, and byte length verified above.
+        #[allow(clippy::cast_ptr_alignment)]
+        let w_slice =
+            unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), expected_elems) };
+        let key = (required_bytes >= 4_096).then(|| f32_raw_cache_key(&raw[..required_bytes]));
+        let already_ok =
+            key.is_some_and(|k| validated_f32_cache().read().is_ok_and(|g| g.contains(&k)));
+        if !already_ok {
+            if !jero_kernels_rvv::is_f32_slice_finite_fast(w_slice) {
+                return Err(tensor_bounds_err(
+                    weights,
+                    "non-finite F32 weight value in tensor",
+                ));
+            }
+            if let Some(k) = key
+                && let Ok(mut g) = validated_f32_cache().write()
+            {
+                if g.len() >= 2048 {
+                    g.clear();
+                }
+                g.insert(k);
+            }
+        }
+        let eval_rows = |dst: &mut [f32], row_start: usize| -> Result<(), K3Error> {
+            for (local_r, out_slot) in dst.iter_mut().enumerate() {
+                let r = row_start + local_r;
+                let w_row = &w_slice[r * cols..(r + 1) * cols];
+                let dot = kernel.dot_product_f32(w_row, input);
+                if !dot.is_finite() {
+                    return Err(tensor_bounds_err(
+                        weights,
+                        format!("non-finite F32 matvec output at row {r}"),
+                    ));
+                }
+                *out_slot = dot;
+            }
+            Ok(())
+        };
+        if expected_elems >= 131_072 && rows >= 64 && rayon::current_num_threads() > 1 {
+            let chunk_rows = rows
+                .div_ceil(rayon::current_num_threads() * 4)
+                .clamp(32, 256);
+            let num_tiles = rows.div_ceil(chunk_rows);
+            let out_addr = out.as_mut_ptr() as usize;
+            let err_flag = core::sync::atomic::AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<K3Error>> = std::sync::Mutex::new(None);
+            let dispatched = jero_kernels_rvv::try_parallel_for_m5(num_tiles, |tile| {
+                if err_flag.load(core::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let r_start = tile * chunk_rows;
+                let r_len = (rows - r_start).min(chunk_rows);
+                // SAFETY: Tiles `[r_start..r_start + r_len]` are disjoint within `out`.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(r_start), r_len)
+                };
+                if let Err(e) = eval_rows(dst, r_start) {
+                    err_flag.store(true, core::sync::atomic::Ordering::Release);
+                    let mut g = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            if dispatched {
+                if err_flag.load(core::sync::atomic::Ordering::Acquire)
+                    && let Some(e) = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                {
+                    return Err(e);
+                }
+                return Ok(());
+            }
+        }
+        return eval_rows(out, 0);
+    }
+
     let mut chunk_buf = [0.0_f32; CHUNK];
     for (r, out_slot) in out.iter_mut().enumerate() {
         let row_byte_base = r * cols * 4;
@@ -180,11 +292,13 @@ fn matvec_f32_parallel(
     input: &[f32],
 ) -> Result<(), K3Error> {
     #[cfg(not(miri))]
-    if out.len() >= 64
+    if out.len().saturating_mul(input.len()) >= 131_072
+        && out.len() >= 64
         && weights.shape().len() == 2
         && weights.shape()[1] == out.len()
         && weights.shape()[0] == input.len()
         && rayon::current_num_threads() > 1
+        && (weights.as_bytes().as_ptr() as usize % align_of::<f32>() != 0)
     {
         let n_threads = rayon::current_num_threads();
         let chunk_rows = out.len().div_ceil(n_threads).clamp(16, 2048);
@@ -231,7 +345,7 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
             "matvec output and input slices cannot be empty",
         ));
     }
-    if input.iter().any(|v| !v.is_finite()) {
+    if !jero_kernels_rvv::is_f32_slice_finite_fast(input) {
         return Err(tensor_bounds_err(
             weights,
             "matvec input activation contains non-finite scalar",
@@ -266,7 +380,7 @@ impl PrequantizedInput {
         inputs: &[f32],
     ) -> Result<(), K3Error> {
         if !self.validated_batch {
-            if inputs.iter().any(|v| !v.is_finite()) {
+            if !jero_kernels_rvv::is_f32_slice_finite_fast(inputs) {
                 return Err(tensor_bounds_err(
                     weights,
                     "matvec input activation contains non-finite scalar",
@@ -292,6 +406,18 @@ impl PrequantizedInput {
         self.ensure_finite_inputs(weights, input)?;
         ensure_matvec_quant_supported(weights)?;
         if weights.quant() == QuantType::F32 {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            if weights.shape().len() == 2
+                && (weights.as_bytes().as_ptr() as usize) % align_of::<f32>() == 0
+            {
+                let req_bytes = out
+                    .len()
+                    .saturating_mul(input.len())
+                    .saturating_mul(size_of::<f32>());
+                if weights.as_bytes().len() >= req_bytes {
+                    return matmul_prequant_q8_parallel(out, weights, input, &mut self.inner, 1);
+                }
+            }
             matvec_f32_parallel(out, weights, input)
         } else {
             matmul_prequant_q8_parallel(out, weights, input, &mut self.inner, 1)
@@ -515,7 +641,8 @@ pub(crate) fn project_named_into_with_prequant(
     let view = weights.tensor(tensor_name)?;
     validate_projection_view(&view, out_len, input.len())?;
     prequant.matvec(out, &view, input)?;
-    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    if !jero_kernels_rvv::is_f32_slice_finite_fast(out) {
+        let idx = out.iter().position(|v| !v.is_finite()).unwrap_or(0);
         return Err(tensor_bounds_err(
             &view,
             format!("linear projection produced non-finite output at index {idx}"),
@@ -548,7 +675,8 @@ pub(crate) fn project_linear_into_with_prequant(
     let view = resolve_required_tensor(weights, candidates)?;
     validate_projection_view(&view, out_len, input.len())?;
     prequant.matvec(out, &view, input)?;
-    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    if !jero_kernels_rvv::is_f32_slice_finite_fast(out) {
+        let idx = out.iter().position(|v| !v.is_finite()).unwrap_or(0);
         return Err(tensor_bounds_err(
             &view,
             format!("linear projection produced non-finite output at index {idx}"),
@@ -558,6 +686,7 @@ pub(crate) fn project_linear_into_with_prequant(
 }
 
 /// Strictly projects `input` into a caller-owned `out` buffer without allocating.
+#[allow(dead_code)]
 pub(crate) fn project_linear_into(
     weights: &dyn ModelWeights,
     candidates: &[&str],
@@ -632,7 +761,8 @@ pub(crate) fn matmul_linear_batch_strict_with_prequant(
     validate_projection_view(&view, out_len, in_len)?;
     prequant.matmul_batch(out, &view, inputs, m)?;
 
-    if let Some((idx, _)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+    if !jero_kernels_rvv::is_f32_slice_finite_fast(out) {
+        let idx = out.iter().position(|v| !v.is_finite()).unwrap_or(0);
         return Err(tensor_bounds_err(
             &view,
             format!("batched linear produced non-finite output at index {idx}"),
